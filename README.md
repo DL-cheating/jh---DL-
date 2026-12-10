@@ -29,6 +29,8 @@
 | 옷(얼굴 밑) 만지기 | 손목이 양 어깨 사이, 턱~가슴 영역 안 | `TOUCH_SEC = 2.0` 초 이상 → 1회 |
 
 - 서 있는 사람(박스가 길고 발목이 보임)은 감독관으로 보고 자리에 배정하지 않습니다.
+- 책상 위 물건(시험지, 필기구, 수정테이프)은 `yolov8s-worldv2`(YOLO-World, 이름만 주면 학습 없이 찾는 모델)로 인식해
+  자리별로 보인 시간을 기록합니다. 노트는 시험지로 봅니다. (`jh_rules/jh_objects.py`)
 - 옷 만지기의 `(→ 이미지)` 단계(상반신을 잘라 이미지 분류 모델로 재확인)는 아직 안 만들었습니다.
   규칙만으로 턱 괴기 등과 헷갈리면 `yolo11-cls` 등으로 추가합니다.
 
@@ -38,17 +40,22 @@
    ```
    python jh_seat_setup.py              # 웹캠 화면에서 책상을 마우스로 드래그 → s 로 저장
    python jh_seat_setup.py --auto       # 앉은 사람 위치로 자동 생성 (확인 후 s)
+   python jh_seat_setup.py --grid 3x2   # 화면을 한 줄 3명 x 2줄로 나눠 자동 생성
+   python jh_seat_setup.py --solo 3     # 노트북 혼자 테스트: 내 자리 1개 + 빈 자리 3개
    ```
-   → `seats.json`(책상·자리 영역), `seating.csv`(배치도 틀), `seats_preview.jpg` 생성
+   → `seats.json`(책상·자리 영역), `seating.csv`(배치도 틀), `seats_preview.jpg`(얼굴 모자이크) 생성
 2. **배치도 채우기**: `seating.csv` 의 `exam_no`, `name` 칸에 수험번호·이름 입력
 3. **감독 실행**
    ```
    python jh_exam_monitor.py                    # 웹캠 실시간
    python jh_exam_monitor.py --source mock.mp4  # 녹화 영상 분석
+   python jh_exam_monitor.py --blur-others      # 노트북 테스트: 나 말고 다른 사람은 모자이크
    ```
    - 자리마다 네모 + 수험번호 + `A(자리비움) T(옷 만지기) W(손목)` 횟수 표시
    - 경고 시 해당 자리 네모 색이 바뀌고 왼쪽 위에 경고 문구 표시
-   - `q` 종료 → 결과 화면 + `results/summary_*.json`(자리별 요약), `results/events_*.csv`(사건 목록)
+   - 시험지·필기구·수정테이프 박스 표시 (`--no-objects` 로 끄기)
+   - `q` / Esc / 창 X 종료 → 결과 화면 + `results/summary_*.json`(자리별 요약), `results/events_*.csv`(사건 목록)
+   - 감독 화면이 `results/video_*.mp4` 로 녹화됨 (`--no-record` 로 끄기)
 
 ## 해야 할 일
 
@@ -58,6 +65,7 @@
 - [ ] 앞줄이 뒷줄을 가리는 경우 처리 확인
 - [ ] 5번(웹 개발)과 결과 전달 형식 맞추기 (`summary_*.json` 기준)
 - [ ] 가중치(x10, x2) 계산을 어디서 할지 정하기
+- [ ] 수정테이프 인식 확인 및 물건 인식 기준값(`OBJ_CONF`) 조정
 
 ## 폴더 구조
 
@@ -70,7 +78,9 @@ jh---DL-/
 │   │   ├── jh_common.py          공통 (사람 찾기, 자리 배정, 횟수 세기)
 │   │   ├── jh_absent.py          1) 자리비움 (0/1)
 │   │   ├── jh_wrist_off.py       2) 손목 책상 위에 없음 (횟수)
-│   │   └── jh_touch_clothes.py   3) 옷(얼굴 밑) 만지기 (횟수)
+│   │   ├── jh_touch_clothes.py   3) 옷(얼굴 밑) 만지기 (횟수)
+│   │   └── jh_objects.py         + 책상 위 물건 (시험지, 필기구, 수정테이프)
+│   ├── jh_test_results/      테스트 결과 정리 (숫자만, 사진·영상 없음)
 │   ├── jh-data/
 │   │   ├── images/    사진 (클래스별 하위 폴더)
 │   │   └── yolo/      YOLO 데이터
@@ -83,4 +93,4 @@ jh---DL-/
     └── saved_frames/  오분류 프레임 저장
 ```
 
-> 이 저장소는 공개 저장소입니다. 데이터 이미지와 `.pt` 모델 파일은 올리지 않습니다.
+> 이 저장소는 공개 저장소입니다. 데이터 이미지, 녹화 영상, `.pt` 모델 파일은 올리지 않습니다.
