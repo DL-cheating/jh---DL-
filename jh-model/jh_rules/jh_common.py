@@ -64,6 +64,38 @@ class Episode:
         return t - self.since if self.active else 0.0
 
 
+class MoveCounter:
+    """반복 동작 세기: 손이 영역에 '들어왔다 떨어진' 횟수.
+    press_sec 이상 들어와 있으면 1회, release_sec 이상 떨어져야 다음 회를 셀 수 있음.
+    (release_sec 보다 짧게 떨어진 건 관절 깜빡임으로 보고 같은 동작으로 봄)"""
+
+    def __init__(self, seat, kind, press_sec, release_sec, log):
+        self.seat, self.kind, self.log = seat, kind, log
+        self.press_sec, self.release_sec = press_sec, release_sec
+        self.since = self.last_in = None
+        self.pressed = False
+        self.count = 0
+
+    def update(self, cond, t):
+        if cond:
+            if self.since is None:
+                self.since = t
+            self.last_in = t
+            if not self.pressed and t - self.since >= self.press_sec:
+                self.pressed = True
+                self.count += 1
+        elif self.since is not None and t - self.last_in >= self.release_sec:
+            self.close()
+
+    def close(self, t=None):
+        if self.pressed:
+            dur = self.last_in - self.since
+            self.log.append([self.seat["id"], self.seat["exam_no"], self.kind,
+                             fmt(self.since), fmt(self.last_in), round(dur, 1)])
+        self.since = self.last_in = None
+        self.pressed = False
+
+
 def person_list(r):
     """YOLO pose 결과 → 앉은 사람 목록 (서 있는 사람 제외)"""
     out = []

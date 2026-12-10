@@ -33,7 +33,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from jh_rules import jh_absent, jh_objects, jh_touch_clothes, jh_wrist_off  # noqa: E402
-from jh_rules.jh_common import Episode, assign, fmt, person_list  # noqa: E402
+from jh_rules.jh_common import Episode, MoveCounter, assign, fmt, person_list  # noqa: E402
 
 PREDICT_EVERY = 2     # 몇 프레임마다 AI를 돌릴지 (속도 조절)
 OBJ_EVERY = 10        # 물건 인식은 무거워서 더 드물게
@@ -105,6 +105,8 @@ def main():
     seats = load_seats(args.seats, args.seating)
     log = []
     eps = {s["id"]: {key: Episode(s, mod.NAME, sec, log) for key, mod, sec, _, _ in ITEMS} for s in seats}
+    tc = jh_touch_clothes
+    moves = {s["id"]: MoveCounter(s, tc.MOVE_NAME, tc.MOVE_PRESS_SEC, tc.MOVE_RELEASE_SEC, log) for s in seats}
     obj_model = None
     if not args.no_objects and os.path.exists(jh_objects.WORLD_MODEL):
         obj_model = jh_objects.load()
@@ -162,7 +164,10 @@ def main():
             for s in seats:
                 p = assigned.get(s["id"])
                 for key, mod, _, _, _ in ITEMS:
-                    eps[s["id"]][key].update(mod.judge(p, s), t)
+                    v = mod.judge(p, s)
+                    eps[s["id"]][key].update(v, t)
+                    if key == "touch":
+                        moves[s["id"]].update(v, t)
                 if p is not None:
                     zones[s["id"]] = jh_touch_clothes.zone(p, s)
 
@@ -191,7 +196,7 @@ def main():
                 tz = [int(v) for v in zones[s["id"]]]
                 cv2.rectangle(show, (tz[0], tz[1]), (tz[2], tz[3]), (0, 255, 255), 1)
             cv2.putText(show, s["label"], (z[0] + 6, z[1] + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, c, 2)
-            cv2.putText(show, f"A{e['absent'].count} T{e['touch'].count} W{e['wrist'].count}",
+            cv2.putText(show, f"A{e['absent'].count} T{e['touch'].count}({moves[s['id']].count}) W{e['wrist'].count}",
                         (z[0] + 6, z[1] + 56), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
             for name, color, key in active:
                 alerts.append((f"{s['label']} {name} {e[key].current(t):.0f}s", color))
@@ -233,6 +238,7 @@ def main():
     for s in seats:
         for e in eps[s["id"]].values():
             e.close(t)
+        moves[s["id"]].close()
 
     def clock(mmss):
         """경과 시간(mm:ss) → 실제 시각 HH:MM:SS (웹캠일 때만, 영상은 빈칸)"""
@@ -250,6 +256,7 @@ def main():
             "absent_count": e["absent"].count, "absent_sec": round(e["absent"].total, 1),
             "wrist_off_count": e["wrist"].count, "wrist_off_sec": round(e["wrist"].total, 1),
             "touch_count": e["touch"].count, "touch_sec": round(e["touch"].total, 1),
+            "touch_moves": moves[s["id"]].count,
             "objects_sec": {k: round(v, 1) for k, v in obj_sec[s["id"]].items()} if obj_model else None,
         })
 
@@ -263,12 +270,12 @@ def main():
 
     print("\n================ 결과 ================")
     print(f"시작 {started_str}, 길이 {fmt(t)}")
-    print("자리   수험번호      자리비움(0/1)  손목 책상 밖  옷 만지기")
+    print("자리   수험번호      자리비움(0/1)  손목 책상 밖  옷 만지기 / 동작(반복)")
     for r in summary:
         print(f"{r['seat_id']:<6}{r['exam_no'] or '-':<12}"
               f"{r['absent']} ({r['absent_sec']:.0f}s)      "
               f"{r['wrist_off_count']}회 ({r['wrist_off_sec']:.0f}s)    "
-              f"{r['touch_count']}회 ({r['touch_sec']:.0f}s)")
+              f"{r['touch_count']}회 ({r['touch_sec']:.0f}s) / 동작 {r['touch_moves']}회")
     if obj_model:
         print("물건이 보인 시간(초)  시험지 / 필기구 / 수정테이프")
         for r in summary:
@@ -281,6 +288,7 @@ def main():
     if not args.no_show:
         en = {mod.NAME: name for _, mod, _, name, _ in ITEMS}
         ec = {mod.NAME: color for _, mod, _, _, color in ITEMS}
+        en[tc.MOVE_NAME], ec[tc.MOVE_NAME] = "TOUCH MOVE", (0, 200, 200)
         per_col, cols = 18, 2
         shown_ev = log[: per_col * cols]
         ev_rows = min(len(shown_ev), per_col)
@@ -288,11 +296,11 @@ def main():
         board = np.full((H, 1400, 3), 30, dtype=np.uint8)
         title = f"RESULT   {started_str} ~ {time.strftime('%H:%M:%S') if live else ''}   ({fmt(t)})"
         cv2.putText(board, title, (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
-        cv2.putText(board, "Seat   ExamNo        Away   HandsOff   Touch", (30, 100),
+        cv2.putText(board, "Seat   ExamNo        Away   HandsOff   Touch(moves)", (30, 100),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (180, 180, 180), 2)
         for i, r in enumerate(summary):
             row = (f"{r['seat_id']:<6} {(r['exam_no'] or '-'):<12}  {r['absent']:>3}   "
-                   f"{r['wrist_off_count']:>8}   {r['touch_count']:>5}")
+                   f"{r['wrist_off_count']:>8}   {r['touch_count']:>5}({r['touch_moves']})")
             flag = r["absent"] or r["touch_count"] or r["wrist_off_count"]
             cv2.putText(board, row, (30, 145 + 45 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.75,
                         (80, 80, 255) if flag else (200, 255, 200), 2)
