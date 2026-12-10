@@ -1,0 +1,214 @@
+"""
+다인원(4~6명) 시험 감독 - 3번 담당 항목 실행 파일
+
+칠판 위 정면 카메라 1대로 여러 명을 동시에 보면서 자리마다 판정합니다.
+항목별 판정 규칙은 rules/ 폴더에 있습니다.
+  rules/absent.py        1) 자리비움 (0/1)
+  rules/wrist_off.py     2) 손목 책상 위에 없음 (횟수)
+  rules/touch_clothes.py 3) 옷(얼굴 밑) 만지기 (횟수)
+
+먼저 seat_setup.py 로 seats.json(책상 영역)과 seating.csv(수험번호)를 만들어야 합니다.
+
+실행 예
+    python exam_monitor.py                       # 웹캠 0번 실시간
+    python exam_monitor.py --source mock.mp4     # 녹화 영상 분석
+조작
+    q : 종료 → 결과 화면 + results/ 폴더에 결과 저장
+    s : 현재 화면 저장 (saved_frames/)
+"""
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rules import absent, touch_clothes, wrist_off  # noqa: E402
+from rules.common import Episode, assign, fmt, person_list  # noqa: E402
+
+PREDICT_EVERY = 2     # 몇 프레임마다 AI를 돌릴지 (속도 조절)
+
+# 항목 목록: (키, 규칙 모듈, 기준 시간, 화면 표시 이름, 색)
+ITEMS = [
+    ("absent", absent, absent.ABSENT_SEC, "AWAY", (0, 0, 255)),
+    ("touch", touch_clothes, touch_clothes.TOUCH_SEC, "TOUCH", (0, 255, 255)),
+    ("wrist", wrist_off, wrist_off.WRIST_SEC, "HANDS OFF", (255, 0, 255)),
+]
+
+
+def load_seats(seats_path, seating_path):
+    with open(seats_path, encoding="utf-8") as f:
+        data = json.load(f)
+    names = {}
+    if os.path.exists(seating_path):
+        with open(seating_path, encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                names[row["seat_id"]] = (row.get("exam_no", "").strip(), row.get("name", "").strip())
+    seats = []
+    for s in data["seats"]:
+        exam_no, name = names.get(s["id"], ("", ""))
+        seats.append({**s, "exam_no": exam_no, "name": name,
+                      "label": f"{s['id']}({exam_no})" if exam_no else s["id"]})
+    return seats
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--source", default="0", help="웹캠 번호, 영상 파일, 또는 사진 파일")
+    ap.add_argument("--seats", default="seats.json")
+    ap.add_argument("--seating", default="seating.csv")
+    ap.add_argument("--model", default="yolo11n-pose.pt")
+    ap.add_argument("--imgsz", type=int, default=1280, help="AI 입력 크기 (뒷줄이 작으면 크게)")
+    ap.add_argument("--max-sec", type=float, default=0, help="이 시간(초) 뒤 자동 종료 (0 = 끄기 전까지)")
+    ap.add_argument("--no-show", action="store_true", help="화면 없이 실행 (테스트용)")
+    args = ap.parse_args()
+
+    from ultralytics import YOLO
+
+    model = YOLO(args.model)
+    seats = load_seats(args.seats, args.seating)
+    log = []
+    eps = {s["id"]: {key: Episode(s, mod.NAME, sec, log) for key, mod, sec, _, _ in ITEMS} for s in seats}
+
+    # 입력: 사진이면 같은 장면을 반복 재생, 영상·웹캠은 그대로
+    still = None
+    if os.path.isfile(args.source) and args.source.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
+        still = cv2.imread(args.source)
+        fps = 10.0
+    else:
+        cap = cv2.VideoCapture(int(args.source) if args.source.isdigit() else args.source)
+        if args.source.isdigit():
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    live = args.source.isdigit()
+
+    win = "exam_monitor  (q: quit, s: save frame)"
+    if not args.no_show:
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win, 1280, 720)
+
+    started_wall = time.time()
+    started_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    frame_idx, t = 0, 0.0
+    zones, sk = {}, None
+    while True:
+        if still is not None:
+            frame = still.copy()
+        else:
+            ok, frame = cap.read()
+            if not ok:
+                break
+        # 시간: 웹캠은 실제 시간, 영상·사진은 프레임 기준 시간 (분석 속도와 무관하게)
+        t = time.time() - started_wall if live else frame_idx / fps
+        if args.max_sec and t >= args.max_sec:
+            break
+
+        if frame_idx % PREDICT_EVERY == 0:
+            r = model(frame, imgsz=args.imgsz, verbose=False)[0]
+            sk = r.plot(boxes=False, labels=False)  # 관절 뼈대만 그림
+            assigned = assign(person_list(r), seats)
+            zones = {}
+            for s in seats:
+                p = assigned.get(s["id"])
+                for key, mod, _, _, _ in ITEMS:
+                    eps[s["id"]][key].update(mod.judge(p, s), t)
+                if p is not None:
+                    zones[s["id"]] = touch_clothes.zone(p)
+
+        show = sk.copy() if sk is not None else frame.copy()
+        alerts = []
+        for s in seats:
+            e = eps[s["id"]]
+            active = [(name, color, key) for key, _, _, name, color in ITEMS if e[key].active]
+            c = active[0][1] if active else (0, 200, 0)
+            z, d = s["zone"], s["desk"]
+            cv2.rectangle(show, (z[0], z[1]), (z[2], z[3]), c, 4 if active else 2)
+            cv2.rectangle(show, (d[0], d[1]), (d[2], d[3]), (255, 160, 0), 1)
+            if zones.get(s["id"]) is not None:
+                tz = [int(v) for v in zones[s["id"]]]
+                cv2.rectangle(show, (tz[0], tz[1]), (tz[2], tz[3]), (0, 255, 255), 1)
+            cv2.putText(show, s["label"], (z[0] + 6, z[1] + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, c, 2)
+            cv2.putText(show, f"A{e['absent'].count} T{e['touch'].count} W{e['wrist'].count}",
+                        (z[0] + 6, z[1] + 56), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            for name, color, key in active:
+                alerts.append((f"{s['label']} {name} {e[key].current(t):.0f}s", color))
+
+        cv2.putText(show, fmt(t), (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+        for i, (msg, c) in enumerate(alerts[:6]):
+            cv2.putText(show, msg, (20, 90 + 40 * i), cv2.FONT_HERSHEY_SIMPLEX, 1.0, c, 3)
+
+        if not args.no_show:
+            cv2.imshow(win, show)
+            delay = 1 if (live or still is None) else int(1000 / fps)
+            k = cv2.waitKey(delay) & 0xFF
+            if k == ord("q"):
+                break
+            if k == ord("s"):
+                os.makedirs("saved_frames", exist_ok=True)
+                cv2.imwrite(f"saved_frames/{int(time.time())}.jpg", frame)
+        frame_idx += 1
+
+    if still is None:
+        cap.release()
+    cv2.destroyAllWindows()
+
+    # ===== 결과 정리 =====
+    for s in seats:
+        for e in eps[s["id"]].values():
+            e.close(t)
+
+    summary = []
+    for s in seats:
+        e = eps[s["id"]]
+        summary.append({
+            "seat_id": s["id"], "exam_no": s["exam_no"], "name": s["name"],
+            "absent": 1 if e["absent"].count > 0 else 0,
+            "absent_count": e["absent"].count, "absent_sec": round(e["absent"].total, 1),
+            "wrist_off_count": e["wrist"].count, "wrist_off_sec": round(e["wrist"].total, 1),
+            "touch_count": e["touch"].count, "touch_sec": round(e["touch"].total, 1),
+        })
+
+    os.makedirs("results", exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    with open(f"results/summary_{stamp}.json", "w", encoding="utf-8") as f:
+        json.dump({"start": started_str, "duration_sec": round(t, 1), "source": args.source,
+                   "seats": summary}, f, ensure_ascii=False, indent=2)
+    with open(f"results/events_{stamp}.csv", "w", encoding="utf-8-sig", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["seat_id", "exam_no", "event", "start", "end", "sec"])
+        wr.writerows(log)
+
+    print("\n================ 결과 ================")
+    print(f"시작 {started_str}, 길이 {fmt(t)}")
+    print("자리   수험번호      자리비움(0/1)  손목 책상 밖  옷 만지기")
+    for r in summary:
+        print(f"{r['seat_id']:<6}{r['exam_no'] or '-':<12}"
+              f"{r['absent']} ({r['absent_sec']:.0f}s)      "
+              f"{r['wrist_off_count']}회 ({r['wrist_off_sec']:.0f}s)    "
+              f"{r['touch_count']}회 ({r['touch_sec']:.0f}s)")
+    print(f"저장: results/summary_{stamp}.json, results/events_{stamp}.csv")
+
+    if not args.no_show:
+        board = np.full((140 + 45 * len(summary), 900, 3), 30, dtype=np.uint8)
+        cv2.putText(board, f"RESULT   ({fmt(t)})", (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 2)
+        cv2.putText(board, "Seat   ExamNo        Away   HandsOff   Touch", (30, 100),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (180, 180, 180), 2)
+        for i, r in enumerate(summary):
+            row = (f"{r['seat_id']:<6} {(r['exam_no'] or '-'):<12}  {r['absent']:>3}   "
+                   f"{r['wrist_off_count']:>8}   {r['touch_count']:>5}")
+            flag = r["absent"] or r["touch_count"] or r["wrist_off_count"]
+            cv2.putText(board, row, (30, 145 + 45 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.75,
+                        (80, 80, 255) if flag else (200, 255, 200), 2)
+        cv2.imshow("result  (any key to close)", board)
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
