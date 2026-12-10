@@ -17,3 +17,6 @@ jh-model/jh-data/yolo/**/*
 # 파이썬 임시 파일
 __pycache__/
 *.pyc
+
+# 지우개 참고 사진 (내 손·책상이 찍힐 수 있음)
+jh-model/eraser_refs/

@@ -9,7 +9,7 @@
 from .jh_common import KP_CONF, L_SH, L_WR, NOSE, R_SH, R_WR, inside
 
 NAME = "옷 만지기"
-TOUCH_SEC = 2.0
+TOUCH_SEC = 1.5   # 임의값 (12/10 준혁: 2초가 길어서 1.5초로)
 
 # 반복 동작 세기 (임의값, 팀이 세는 기준을 정하면 조정)
 #   touch_count : TOUCH_SEC 이상 이어진 덩어리 수 (오래 만짐 위주)

@@ -28,6 +28,8 @@ PROMPTS = {
     "pen": "pen",
     "correction tape": "correction",
     "eraser": "correction",
+    "rubber eraser": "eraser?",
+    "small white object": "eraser?",
     "cell phone": None,
     "smartphone": None,
     "wallet": None,
@@ -41,29 +43,51 @@ SHOW = {"exam_paper": ("EXAM PAPER", (255, 255, 255)),
         "correction": ("CORRECTION", (255, 0, 0))}
 
 
+CAND_CONF = 0.05    # 지우개 후보는 더 낮은 확신도까지 보고, 등록한 지우개 사진과 비교해서 거름
+CAND_MAX = 8        # 한 화면에서 비교할 후보 최대 수 (CPU 부담)
+ERASER = None       # jh_eraser.Verifier (지우개를 등록했을 때만)
+
+
 def load(path=WORLD_MODEL):
+    global ERASER
     from ultralytics import YOLO
+
+    from . import jh_eraser
 
     m = YOLO(path)
     m.set_classes(list(PROMPTS))
+    ERASER = jh_eraser.load()
+    if ERASER is not None:
+        print(f"[물건 인식] 등록한 지우개 사진 {len(ERASER.E)}장으로 지우개 확인 (기준 {ERASER.thr:.2f})")
     return m
 
 
 def detect(model, frame, imgsz=1280):
     """[(물건 이름, conf, [x1,y1,x2,y2]), ...]"""
     # agnostic_nms: 한 물건에 이름이 여러 개 붙으면 가장 확실한 이름 하나만 (휴대폰 vs 시험지)
-    r = model(frame, imgsz=imgsz, conf=OBJ_CONF, agnostic_nms=True, verbose=False)[0]
+    low = CAND_CONF if ERASER is not None else OBJ_CONF
+    r = model(frame, imgsz=imgsz, conf=low, agnostic_nms=True, verbose=False)[0]
     out = []
     if r.boxes is None:
         return out
     names = list(PROMPTS)
+    H, W = frame.shape[:2]
+    cands = []
     for c, cf, b in zip(r.boxes.cls.cpu().numpy(), r.boxes.conf.cpu().numpy(), r.boxes.xyxy.cpu().numpy()):
         kind, box = PROMPTS[names[int(c)]], [int(v) for v in b]
-        if kind is None:
+        small = (box[2] - box[0]) * (box[3] - box[1]) < 0.04 * W * H
+        if ERASER is not None and small and kind in (None, "eraser?", "correction"):
+            cands.append((float(cf), box))  # 지우개일 수도 있는 작은 물체 → 사진 비교
+        if kind in (None, "eraser?") or cf < OBJ_CONF:
             continue  # 휴대폰 등: 시험지로 잘못 잡히지 않게 찾기만 하고 버림
         if any(k == kind and _iou(box, ob) > 0.6 for k, _, ob in out):
             continue  # 같은 물건을 이름만 달리 두 번 찾은 경우 (pen / pencil)
         out.append((kind, float(cf), box))
+    if cands:
+        cands = sorted(cands, key=lambda x: -x[0])[:CAND_MAX]
+        for sim, (_, box) in zip(ERASER.scores(frame, [b for _, b in cands]), cands):
+            if sim >= ERASER.thr and not any(k == "correction" and _iou(box, ob) > 0.3 for k, _, ob in out):
+                out.append(("correction", sim, box))
     return out
 
 
