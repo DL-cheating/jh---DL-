@@ -22,12 +22,17 @@ def inside(pt, r):
     return r[0] <= pt[0] <= r[2] and r[1] <= pt[1] <= r[3]
 
 
+GAP_SEC = 1.0   # 조건이 이 시간보다 짧게 끊기면 같은 행동이 이어진 것으로 봄 (관절 깜빡임 대비, 임의값)
+
+
 class Episode:
-    """조건이 min_sec 이상 이어지면 1회로 세고, 시작·끝을 기록"""
+    """조건이 min_sec 이상 이어지면 1회로 세고, 시작·끝을 기록.
+    GAP_SEC 보다 짧게 끊긴 건 무시 (한두 장면 관절을 놓쳐도 1회가 2회로 쪼개지지 않게)"""
 
     def __init__(self, seat, kind, min_sec, log):
         self.seat, self.kind, self.min_sec, self.log = seat, kind, min_sec, log
         self.since = None
+        self.last_true = None
         self.active = False
         self.count = 0
         self.total = 0.0
@@ -36,12 +41,15 @@ class Episode:
         if cond:
             if self.since is None:
                 self.since = t
+            self.last_true = t
             if not self.active and t - self.since >= self.min_sec:
                 self.active = True
                 self.count += 1
                 print(f"[{fmt(t)}] {self.seat['label']}  {self.kind} 시작 ({self.count}회째)")
+        elif self.since is not None and t - self.last_true < GAP_SEC:
+            return  # 잠깐 끊김 → 계속 이어지는 것으로
         else:
-            self.close(t)
+            self.close(self.last_true if self.last_true is not None else t)
 
     def close(self, t):
         if self.active:
@@ -50,7 +58,7 @@ class Episode:
             self.log.append([self.seat["id"], self.seat["exam_no"], self.kind,
                              fmt(self.since), fmt(t), round(dur, 1)])
             print(f"[{fmt(t)}] {self.seat['label']}  {self.kind} 끝 ({dur:.1f}초)")
-        self.since, self.active = None, False
+        self.since, self.last_true, self.active = None, None, False
 
     def current(self, t):
         return t - self.since if self.active else 0.0

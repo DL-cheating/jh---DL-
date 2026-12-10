@@ -10,13 +10,15 @@ from .jh_common import KP_CONF, L_SH, L_WR, NOSE, R_SH, R_WR, inside
 
 NAME = "옷 만지기"
 TOUCH_SEC = 2.0
-SIDE = 0.1    # 영역을 어깨 너비의 이 비율만큼 좌우로 넓힘
+SIDE = 0.2    # 영역을 어깨 너비의 이 비율만큼 좌우로 넓힘 (12/10 녹화본으로 조정: 0.1 → 0.2)
 CHIN = 0.5    # 코~어깨 사이 이 비율 지점을 '턱'으로 봄
-CHEST = 0.7   # 어깨선에서 어깨 너비의 이 비율만큼 아래를 '가슴'으로 봄
+CHEST = 0.8   # 어깨선에서 어깨 너비의 이 비율만큼 아래까지 (12/10 녹화본으로 조정: 0.7 → 0.8)
+DESK_MARGIN = 10  # 단, 책상 윗면보다 이만큼(px) 위까지만 → 책상 위에서 필기하는 손은 제외
+WR_CONF = 0.4     # 옷을 쥐면 손목이 가려져 신뢰도가 떨어져서, 이 규칙만 기준을 낮춤 (0.5 → 0.4)
 
 
-def zone(person):
-    """턱~가슴 영역 (x1, y1, x2, y2). 코·양 어깨가 안 보이면 None"""
+def zone(person, seat=None):
+    """턱~가슴(배) 영역 (x1, y1, x2, y2). 코·양 어깨가 안 보이면 None"""
     k, kc = person["kxy"], person["kc"]
     if min(kc[NOSE], kc[L_SH], kc[R_SH]) < KP_CONF:
         return None
@@ -24,14 +26,17 @@ def zone(person):
     sw = sx2 - sx1
     sh_y = (k[L_SH][1] + k[R_SH][1]) / 2
     nose_y = k[NOSE][1]
-    return (sx1 - SIDE * sw, nose_y + CHIN * (sh_y - nose_y), sx2 + SIDE * sw, sh_y + CHEST * sw)
+    bottom = sh_y + CHEST * sw
+    if seat is not None:
+        bottom = min(bottom, seat["desk"][1] - DESK_MARGIN)
+    return (sx1 - SIDE * sw, nose_y + CHIN * (sh_y - nose_y), sx2 + SIDE * sw, bottom)
 
 
 def judge(person, seat):
     if person is None:
         return False
-    z = zone(person)
+    z = zone(person, seat)
     if z is None:
         return False
     k, kc = person["kxy"], person["kc"]
-    return any(kc[j] >= KP_CONF and inside(k[j], z) for j in (L_WR, R_WR))
+    return any(kc[j] >= WR_CONF and inside(k[j], z) for j in (L_WR, R_WR))

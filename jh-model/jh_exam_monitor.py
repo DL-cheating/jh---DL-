@@ -164,7 +164,7 @@ def main():
                 for key, mod, _, _, _ in ITEMS:
                     eps[s["id"]][key].update(mod.judge(p, s), t)
                 if p is not None:
-                    zones[s["id"]] = jh_touch_clothes.zone(p)
+                    zones[s["id"]] = jh_touch_clothes.zone(p, s)
 
         if obj_model is not None and frame_idx % OBJ_EVERY == 0:
             objs = jh_objects.detect(obj_model, frame, args.imgsz)
@@ -234,6 +234,13 @@ def main():
         for e in eps[s["id"]].values():
             e.close(t)
 
+    def clock(mmss):
+        """경과 시간(mm:ss) → 실제 시각 HH:MM:SS (웹캠일 때만, 영상은 빈칸)"""
+        if not live:
+            return ""
+        m, sec_ = mmss.split(":")
+        return time.strftime("%H:%M:%S", time.localtime(started_wall + int(m) * 60 + int(sec_)))
+
     summary = []
     for s in seats:
         e = eps[s["id"]]
@@ -251,8 +258,8 @@ def main():
                    "seats": summary}, f, ensure_ascii=False, indent=2)
     with open(f"results/events_{stamp}.csv", "w", encoding="utf-8-sig", newline="") as f:
         wr = csv.writer(f)
-        wr.writerow(["seat_id", "exam_no", "event", "start", "end", "sec"])
-        wr.writerows(log)
+        wr.writerow(["seat_id", "exam_no", "event", "start", "end", "sec", "clock_start", "clock_end"])
+        wr.writerows([row + [clock(row[3]), clock(row[4])] for row in log])
 
     print("\n================ 결과 ================")
     print(f"시작 {started_str}, 길이 {fmt(t)}")
@@ -272,8 +279,15 @@ def main():
         print(f"녹화: {video_path}")
 
     if not args.no_show:
-        board = np.full((140 + 45 * len(summary), 900, 3), 30, dtype=np.uint8)
-        cv2.putText(board, f"RESULT   ({fmt(t)})", (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 2)
+        en = {mod.NAME: name for _, mod, _, name, _ in ITEMS}
+        ec = {mod.NAME: color for _, mod, _, _, color in ITEMS}
+        per_col, cols = 18, 2
+        shown_ev = log[: per_col * cols]
+        ev_rows = min(len(shown_ev), per_col)
+        H = 170 + 45 * len(summary) + 60 + 30 * max(ev_rows, 1) + 50
+        board = np.full((H, 1400, 3), 30, dtype=np.uint8)
+        title = f"RESULT   {started_str} ~ {time.strftime('%H:%M:%S') if live else ''}   ({fmt(t)})"
+        cv2.putText(board, title, (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
         cv2.putText(board, "Seat   ExamNo        Away   HandsOff   Touch", (30, 100),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (180, 180, 180), 2)
         for i, r in enumerate(summary):
@@ -282,6 +296,20 @@ def main():
             flag = r["absent"] or r["touch_count"] or r["wrist_off_count"]
             cv2.putText(board, row, (30, 145 + 45 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.75,
                         (80, 80, 255) if flag else (200, 255, 200), 2)
+        y0 = 145 + 45 * len(summary) + 30
+        hdr = "EVENTS   seat  event        elapsed (clock)            sec"
+        cv2.putText(board, hdr, (30, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (180, 180, 180), 2)
+        if not log:
+            cv2.putText(board, "no events", (30, y0 + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (200, 200, 200), 1)
+        for i, row in enumerate(shown_ev):
+            sid, _, kind, a, b, dur = row[:6]
+            ck = f" ({clock(a)}~{clock(b)})" if live else ""
+            txt = f"{sid:<4} {en.get(kind, kind):<10} {a}~{b}{ck}  {dur:.1f}s"
+            x, y = 30 + 680 * (i // per_col), y0 + 32 + 30 * (i % per_col)
+            cv2.putText(board, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, ec.get(kind, (255, 255, 255)), 1)
+        if len(log) > len(shown_ev):
+            cv2.putText(board, f"+{len(log) - len(shown_ev)} more -> results/events_{stamp}.csv",
+                        (30, H - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 180, 180), 1)
         cv2.imshow("result  (any key to close)", board)
         cv2.waitKey(0)
         cv2.destroyAllWindows()

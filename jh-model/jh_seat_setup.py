@@ -8,6 +8,8 @@
     python jh_seat_setup.py                     # 웹캠 0번 화면에서 직접 그리기
     python jh_seat_setup.py --source class.jpg  # 사진에서 그리기
     python jh_seat_setup.py --auto              # AI가 앉은 사람 위치로 자동 생성 (확인 후 저장)
+    python jh_seat_setup.py --grid 3x2 --me     # 3명 x 2줄 + 내 자리(아랫줄 가운데)만 크게 (웹캠 테스트)
+    python jh_seat_setup.py --empty 4 --live    # 내 자리 크게 + 사람 없는 곳에 작은 빈 자리 4개 (웹캠 테스트)
 
 직접 그리기 조작
     마우스 드래그 : 책상 영역(책상 윗면) 그리기 → 자리 1, 2, 3 ... 순서로 번호가 붙음
@@ -41,12 +43,84 @@ def zone_from_desk(desk, w, h):
     return [zx1, zy1, zx2, int(y2)]
 
 
-def grab_frame(source):
+ME_WIDEN = 0.2  # --empty 에서 내 자리를 좌우로 더 넓히는 비율 (임의값)
+ME_IDX = None  # --grid 와 --me 를 같이 쓸 때 내 자리 번호(0부터). 다른 자리 영역은 내 영역과 안 겹치게 잘림
+
+
+def clip_zone(z, mz):
+    """z 에서 mz(내 자리 영역)와 겹치는 부분을 빼고 남는 가장 큰 직사각형"""
+    if z[2] <= mz[0] or mz[2] <= z[0] or z[3] <= mz[1] or mz[3] <= z[1]:
+        return z
+    parts = [[z[0], z[1], min(z[2], mz[0]), z[3]], [max(z[0], mz[2]), z[1], z[2], z[3]],
+             [z[0], z[1], z[2], min(z[3], mz[1])], [z[0], max(z[1], mz[3]), z[2], z[3]]]
+    parts = [q for q in parts if q[2] > q[0] and q[3] > q[1]]
+    if not parts:
+        return [z[0], z[1], z[0], z[1]]  # 내 몸에 완전히 가려진 자리 → 아무도 배정 안 됨
+    return max(parts, key=lambda q: (q[2] - q[0]) * (q[3] - q[1]))
+
+
+def zones_for(desks, w, h):
+    zs = [zone_from_desk(d, w, h) for d in desks]
+    if ME_IDX is not None and ME_IDX < len(zs):
+        zs = [z if i == ME_IDX else clip_zone(z, zs[ME_IDX]) for i, z in enumerate(zs)]
+    return zs
+
+
+def live_frame(cap, model_path, grid="", me_on=False, skip=(), empty=0):
+    """웹캠 화면을 계속 보여 주며 각도를 맞추게 함 → Enter / Space / s / 창 X 로 그 순간 화면을 사용"""
+    from ultralytics import YOLO
+
+    model = YOLO(model_path)
+    win = "angle  (Enter / Space / X: use this view)"
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(win, 1280, 720)
+    cv2.setWindowProperty(win, cv2.WND_PROP_TOPMOST, 1)
+    frame, sk, i, shown = None, None, 0, False
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            continue
+        frame = f
+        if i % 5 == 0:
+            r = model(f, imgsz=640, verbose=False)[0]
+            sk = blur_others_from_result(r.plot(boxes=False, labels=False), r)
+            if empty:  # 지금 화면이면 좌석이 어떻게 잡힐지 미리 보여 줌
+                hh, ww = f.shape[:2]
+                sk = draw(sk, empty_plan(ww, hh, empty, r))
+            elif grid:
+                hh, ww = f.shape[:2]
+                sk = draw(sk, grid_plan(ww, hh, grid, me_on, desks_from_result(r), skip))
+        show = sk.copy() if sk is not None else f.copy()
+        h = show.shape[0]
+        cv2.putText(show, "Desk + hands + notebook at the bottom, shoulders visible", (20, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 255, 255), 3)
+        cv2.putText(show, "Enter / Space / close window = use this view", (20, h - 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
+        cv2.imshow(win, show)
+        k = cv2.waitKey(1) & 0xFF
+        visible = cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) >= 1
+        closed = shown and not visible
+        shown = shown or visible
+        i += 1
+        if k in (13, 32, ord("s"), ord("q"), 27) or closed or os.path.exists("STOP"):
+            break
+    if os.path.exists("STOP"):
+        os.remove("STOP")
+    cv2.destroyAllWindows()
+    print("[각도] 이 화면으로 좌석을 만들어요")
+    return frame
+
+
+def grab_frame(source, live=False, model_path=None, grid="", me_on=False, skip=(), empty=0):
     if os.path.isfile(source) and source.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
         return cv2.imread(source)
     cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+    if live:
+        frame = live_frame(cap, model_path, grid, me_on, skip, empty)
+        cap.release()
+        return frame
     frame = None
     for _ in range(15):  # 카메라가 밝기를 맞출 시간
         ok, f = cap.read()
@@ -61,6 +135,10 @@ def auto_desks(frame, model_path, conf=0.5):
     from ultralytics import YOLO
 
     r = YOLO(model_path)(frame, imgsz=1280, verbose=False)[0]
+    return desks_from_result(r, conf)
+
+
+def desks_from_result(r, conf=0.5):
     desks = []
     if r.boxes is None:
         return desks
@@ -163,11 +241,93 @@ def blur_faces(frame, model_path):
     return img
 
 
+def empty_plan(w, h, n, r):
+    """노트북 혼자 테스트: 내 자리(가장 넓은 사람) 크게 + 사람이 없는 곳에 작은 빈 자리 n개.
+    빈 자리는 네 귀퉁이에 가까운 빈 공간부터 채움. 번호는 윗줄부터, 왼쪽부터."""
+    global ME_IDX
+    found = desks_from_result(r) if r is not None else []
+    if not found:
+        ME_IDX = None
+        return []
+    me = max(found, key=lambda d: d[2] - d[0])
+    mw = me[2] - me[0]
+    # 내 자리는 넉넉하게: 좌우로 ME_WIDEN 만큼 더 넓힘 (몸을 기울여도 자리 안에 있게)
+    me = [max(0, int(me[0] - ME_WIDEN * mw)), me[1], min(w - 1, int(me[2] + ME_WIDEN * mw)), min(me[3], h - 2)]
+    blocked = [zone_from_desk(me, w, h)]
+    if r.boxes is not None:  # 다른 사람 박스도 피함 (조금 넓혀서)
+        for b in r.boxes.xyxy.cpu().numpy():
+            bw, bh = b[2] - b[0], b[3] - b[1]
+            blocked.append([b[0] - 0.05 * bw, b[1] - 0.05 * bh, b[2] + 0.05 * bw, b[3] + 0.05 * bh])
+
+    def hit(z, q):
+        return not (z[2] <= q[0] or q[2] <= z[0] or z[3] <= q[1] or q[3] <= z[1])
+
+    dw, dh = w // 16, h // 22         # 빈 자리 책상 크기 (아주 작게: 1920x1080 기준 120x49)
+    targets = [(0, 0), (w, 0), (0, h), (w, h), (w / 2, 0), (w / 2, h), (0, h / 2), (w, h / 2)]
+    empties = []
+    for tx, ty in targets:
+        if len(empties) >= n:
+            break
+        best = None
+        for y in range(int(dw * 1.1), h - dh, 12):          # 자리 영역이 화면 위로 넘치지 않게
+            for x in range(int(dw * 0.1) + 2, w - dw - int(dw * 0.1) - 2, 12):
+                d = [x, y, x + dw, y + dh]
+                z = zone_from_desk(d, w, h)
+                if any(hit(z, q) for q in blocked):
+                    continue
+                cx, cy = (z[0] + z[2]) / 2, (z[1] + z[3]) / 2
+                dist = (cx - tx) ** 2 + (cy - ty) ** 2
+                if best is None or dist < best[0]:
+                    best = (dist, d, z)
+        if best:
+            empties.append(best[1])
+            blocked.append(best[2])
+    desks = sorted([me] + empties, key=lambda d: (d[1] > h / 2, d[0]))  # 윗줄 먼저, 왼쪽부터
+    ME_IDX = desks.index(me)
+    return desks
+
+
+def grid_plan(w, h, grid, me_on, found, skip=()):
+    """--grid (--me) 좌석 계산. found = 사람별 책상 추정값 (desks_from_result)"""
+    global ME_IDX
+    cols, rows = (int(v) for v in grid.lower().split("x"))
+    desks = fill_desks([], cols * rows, w, h, cols=cols, rows=rows)
+    ME_IDX = None
+    if me_on and found:
+        me = max(found, key=lambda d: d[2] - d[0])
+        ME_IDX = cols * (rows - 1) + cols // 2
+        desks[ME_IDX] = [me[0], me[1], me[2], min(me[3], h - 2)]
+    if skip:  # 뺄 칸 (1부터, 격자 순서). 내 자리는 빼지 않음
+        drop = {k - 1 for k in skip if ME_IDX is None or k - 1 != ME_IDX}
+        me_desk = desks[ME_IDX] if ME_IDX is not None else None
+        desks = [d for i, d in enumerate(desks) if i not in drop]
+        if me_desk is not None:
+            ME_IDX = desks.index(me_desk)
+    return desks
+
+
+def blur_others_from_result(img, r):
+    """가장 넓은 사람(나)만 두고 다른 사람은 몸 전체 모자이크"""
+    if r.boxes is None or len(r.boxes) < 2:
+        return img
+    boxes = r.boxes.xyxy.cpu().numpy()
+    me = int(np.argmax(boxes[:, 2] - boxes[:, 0]))
+    h, w = img.shape[:2]
+    for i, b in enumerate(boxes):
+        if i == me:
+            continue
+        x1, y1, x2, y2 = max(0, int(b[0])), max(0, int(b[1])), min(w, int(b[2])), min(h, int(b[3]))
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            continue
+        small = cv2.resize(img[y1:y2, x1:x2], (max(1, (x2 - x1) // 20), max(1, (y2 - y1) // 20)))
+        img[y1:y2, x1:x2] = cv2.resize(small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST)
+    return img
+
+
 def draw(frame, desks):
     h, w = frame.shape[:2]
     img = frame.copy()
-    for i, d in enumerate(desks):
-        z = zone_from_desk(d, w, h)
+    for i, (d, z) in enumerate(zip(desks, zones_for(desks, w, h))):
         cv2.rectangle(img, (z[0], z[1]), (z[2], z[3]), (0, 200, 0), 2)
         cv2.rectangle(img, (d[0], d[1]), (d[2], d[3]), (255, 160, 0), 2)
         cv2.putText(img, f"S{i + 1}", (z[0] + 6, z[1] + 32), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 0), 3)
@@ -186,10 +346,18 @@ def main():
     ap.add_argument("--fill", type=int, default=0, help="자리가 이 수보다 적으면 가상 자리로 채움 (웹캠 테스트용)")
     ap.add_argument("--solo", type=int, default=0, help="노트북 혼자 테스트: 내 자리 크게 1개 + 옆에 빈 자리 N개")
     ap.add_argument("--grid", default="", help="화면을 칸으로 나눠 자리 생성. 예) 3x2 = 한 줄에 3명, 2줄")
+    ap.add_argument("--me", action="store_true",
+                    help="--grid 와 함께: 아랫줄 가운데 자리를 화면 속 내 위치에 맞춰 크게 (노트북 웹캠 테스트용)")
+    ap.add_argument("--skip", default="", help="--grid 에서 뺄 칸 번호(1부터, 쉼표). 예) 2 = 윗줄 가운데 빼기")
+    ap.add_argument("--empty", type=int, default=0,
+                    help="노트북 혼자 테스트: 내 자리 크게 + 사람 없는 곳에 작은 빈 자리 N개 (자동 배치)")
+    ap.add_argument("--live", action="store_true", help="웹캠 화면을 보면서 각도를 맞춘 뒤 Enter 로 그 화면 사용")
     ap.add_argument("--no-show", action="store_true", help="화면 없이 자동 생성만 (테스트용)")
     args = ap.parse_args()
+    skip = tuple(int(v) for v in args.skip.split(",") if v.strip())
 
-    frame = grab_frame(args.source)
+    frame = grab_frame(args.source, live=args.live and args.source.isdigit(), model_path=args.model,
+                       grid=args.grid, me_on=args.me, skip=skip, empty=args.empty)
     if frame is None:
         raise SystemExit("화면을 가져오지 못했어요. --source 를 확인하세요.")
     h, w = frame.shape[:2]
@@ -197,13 +365,24 @@ def main():
     desks = auto_desks(frame, args.model) if args.auto else []
     if args.auto:
         print(f"[자동] 앉은 사람 {len(desks)}명 → 자리 {len(desks)}개 생성")
-    if args.solo:
+    if args.empty:
+        from ultralytics import YOLO
+        desks = empty_plan(w, h, args.empty, YOLO(args.model)(frame, imgsz=1280, verbose=False)[0])
+        if not desks:
+            raise SystemExit("화면에서 사람을 찾지 못했어요. 카메라 앞에 앉아 주세요.")
+        print(f"[내 자리] S{ME_IDX + 1} (크게) + 빈 자리 {len(desks) - 1}개 (사람 없는 곳, 작게)")
+    elif args.solo:
         desks = solo_desks(auto_desks(frame, args.model), args.solo, w, h)
         print(f"[혼자 테스트] 내 자리 S1 + 빈 자리 {args.solo}개")
     elif args.grid:
         cols, rows = (int(v) for v in args.grid.lower().split("x"))
-        desks = fill_desks([], cols * rows, w, h, cols=cols, rows=rows)
-        print(f"[격자] 한 줄에 {cols}명 x {rows}줄 → 자리 {len(desks)}개")
+        found = auto_desks(frame, args.model) if args.me else []
+        if args.me and not found:
+            raise SystemExit("화면에서 사람을 찾지 못했어요. 카메라 앞에 앉아 주세요.")
+        desks = grid_plan(w, h, args.grid, args.me, found, skip)
+        if ME_IDX is not None:
+            print(f"[내 자리] S{ME_IDX + 1} 을 내 위치에 맞춰 크게, 다른 자리는 겹치지 않게 자름")
+        print(f"[격자] 한 줄에 {cols}명 x {rows}줄{' (' + str(len(skip)) + '칸 뺌)' if skip else ''} → 자리 {len(desks)}개")
     elif args.fill and len(desks) < args.fill:
         before = len(desks)
         desks = fill_desks(desks, args.fill, w, h)
@@ -248,7 +427,7 @@ def main():
                 break
         cv2.destroyAllWindows()
 
-    seats = [{"id": f"S{i + 1}", "desk": d, "zone": zone_from_desk(d, w, h)} for i, d in enumerate(desks)]
+    seats = [{"id": f"S{i + 1}", "desk": d, "zone": z} for i, (d, z) in enumerate(zip(desks, zones_for(desks, w, h)))]
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump({"frame_size": [w, h], "seats": seats}, f, ensure_ascii=False, indent=2)
     cv2.imwrite(os.path.splitext(args.out)[0] + "_preview.jpg", draw(blur_faces(frame, args.model), desks))
