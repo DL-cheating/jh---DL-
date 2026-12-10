@@ -9,7 +9,7 @@
 from .common import KP_CONF, L_SH, L_WR, NOSE, R_SH, R_WR, inside
 
 NAME = "옷 만지기"
-TOUCH_SEC = 1.0
+TOUCH_SEC = 2.0
 SIDE = 0.1    # 영역을 어깨 너비의 이 비율만큼 좌우로 넓힘
 CHIN = 0.5    # 코~어깨 사이 이 비율 지점을 '턱'으로 봄
 CHEST = 0.7   # 어깨선에서 어깨 너비의 이 비율만큼 아래를 '가슴'으로 봄
