@@ -9,6 +9,7 @@
 실행 예
     python jh_trim.py 20261210_160000 --from 35      # 35초부터
     python jh_trim.py --from 1:05                    # 가장 최근 결과, 1분 5초부터
+    python jh_trim.py 20261210_162626 --seat S4      # 내 자리만 남김 (다른 자리 결과 빼기)
     python jh_show_result.py 20261210_160000_from35  # 잘라낸 결과 창 보기
 """
 
@@ -34,7 +35,8 @@ def fmt(s):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("stamp", nargs="?", default="")
-    ap.add_argument("--from", dest="start", required=True, help="시험 시작으로 볼 녹화 시간 (초 또는 m:ss)")
+    ap.add_argument("--from", dest="start", default="0", help="시험 시작으로 볼 녹화 시간 (초 또는 m:ss)")
+    ap.add_argument("--seat", default="", help="이 좌석만 남김 (예: S4, 여러 개는 S1,S4)")
     ap.add_argument("--dir", default="results")
     args = ap.parse_args()
 
@@ -53,6 +55,10 @@ def main():
         rd = csv.DictReader(f)
         cols, rows = rd.fieldnames, list(rd)
 
+    only = {x.strip() for x in args.seat.split(",") if x.strip()}
+    if only:
+        sm["seats"] = [s for s in sm["seats"] if s["seat_id"] in only]
+        rows = [r for r in rows if r["seat_id"] in only]
     kept = []
     for r in rows:
         a, b = sec(r["start"]), sec(r["end"])
@@ -80,7 +86,7 @@ def main():
     sm["duration_sec"] = round(max(0.0, sm.get("duration_sec", 0) - n), 1)
     sm["note"] = f"녹화 {fmt(n)}부터를 시험 시작으로 봄. objects_sec 는 전체 녹화 기준"
 
-    tag = f"{stamp}_from{int(n)}"
+    tag = f"{stamp}_from{int(n)}" + (f"_{'_'.join(sorted(only))}" if only else "")
     with open(os.path.join(args.dir, f"summary_{tag}.json"), "w", encoding="utf-8") as f:
         json.dump(sm, f, ensure_ascii=False, indent=2)
     with open(os.path.join(args.dir, f"events_{tag}.csv"), "w", encoding="utf-8-sig", newline="") as f:

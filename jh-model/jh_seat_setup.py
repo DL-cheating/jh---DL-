@@ -29,6 +29,13 @@ import os
 import cv2
 import numpy as np
 
+sys_path = os.path.dirname(os.path.abspath(__file__))
+import sys  # noqa: E402
+
+if sys_path not in sys.path:
+    sys.path.insert(0, sys_path)
+from jh_rules.jh_common import is_standing  # noqa: E402
+
 ZONE_UP = 1.0      # 자리 영역을 책상 위로 '책상 너비 x 이 값' 만큼 올림
 ZONE_SIDE = 0.10   # 자리 영역을 좌우로 '책상 너비 x 이 값' 만큼 넓힘
 STAND_RATIO = 1.8  # 박스 높이가 너비의 이 배 이상이고 발목이 보이면 '서 있음'
@@ -43,7 +50,8 @@ def zone_from_desk(desk, w, h):
     return [zx1, zy1, zx2, int(y2)]
 
 
-ME_WIDEN = 0.2  # --empty 에서 내 자리를 좌우로 더 넓히는 비율 (임의값)
+ME_WIDEN = 0.1  # (12/10 옆 사람 때문에 0.2 → 0.1) --empty 에서 내 자리를 좌우로 더 넓히는 비율 (임의값)
+BLUR_LIVE = True  # --no-blur 면 각도 맞추는 화면에서 다른 사람 모자이크 안 함
 ME_IDX = None  # --grid 와 --me 를 같이 쓸 때 내 자리 번호(0부터). 다른 자리 영역은 내 영역과 안 겹치게 잘림
 
 
@@ -83,7 +91,9 @@ def live_frame(cap, model_path, grid="", me_on=False, skip=(), empty=0):
         frame = f
         if i % 5 == 0:
             r = model(f, imgsz=640, verbose=False)[0]
-            sk = blur_others_from_result(r.plot(boxes=False, labels=False), r)
+            sk = r.plot(boxes=False, labels=False)
+            if BLUR_LIVE:
+                sk = blur_others_from_result(sk, r)
             if empty:  # 지금 화면이면 좌석이 어떻게 잡힐지 미리 보여 줌
                 hh, ww = f.shape[:2]
                 sk = draw(sk, empty_plan(ww, hh, empty, r))
@@ -148,7 +158,7 @@ def desks_from_result(r, conf=0.5):
         x1, y1, x2, y2 = r.boxes.xyxy[i].cpu().numpy()
         kxy = r.keypoints.xy[i].cpu().numpy()
         kc = r.keypoints.conf[i].cpu().numpy()
-        if (y2 - y1) > STAND_RATIO * (x2 - x1) and max(kc[15], kc[16]) >= 0.5:
+        if is_standing(kxy, kc, (x1, y1, x2, y2)):
             continue  # 키가 길고 발목까지 보이면 서 있는 사람(감독관 등) → 자리로 만들지 않음
         bh = y2 - y1
         # 책상 윗면: 손목이 보이면 손목 높이, 아니면 사람 박스 아래쪽 1/3
@@ -253,6 +263,16 @@ def empty_plan(w, h, n, r):
     mw = me[2] - me[0]
     # 내 자리는 넉넉하게: 좌우로 ME_WIDEN 만큼 더 넓힘 (몸을 기울여도 자리 안에 있게)
     me = [max(0, int(me[0] - ME_WIDEN * mw)), me[1], min(w - 1, int(me[2] + ME_WIDEN * mw)), min(me[3], h - 2)]
+    # 옆에 사람이 있으면 내 자리(영역 포함)가 그 사람 몸에 닿지 않게 그쪽만 줄임
+    if r.boxes is not None:
+        mcx = (me[0] + me[2]) / 2
+        for bx in r.boxes.xyxy.cpu().numpy():
+            if bx[0] <= mcx <= bx[2]:
+                continue  # 나
+            if bx[0] > mcx:
+                me[2] = min(me[2], int(bx[0] - 0.12 * (me[2] - me[0])))
+            elif bx[2] < mcx:
+                me[0] = max(me[0], int(bx[2] + 0.12 * (me[2] - me[0])))
     blocked = [zone_from_desk(me, w, h)]
     if r.boxes is not None:  # 다른 사람 박스도 피함 (조금 넓혀서)
         for b in r.boxes.xyxy.cpu().numpy():
@@ -342,7 +362,7 @@ def main():
     ap.add_argument("--out", default="seats.json")
     ap.add_argument("--seating", default="seating.csv")
     ap.add_argument("--auto", action="store_true", help="AI로 자동 생성")
-    ap.add_argument("--model", default="yolo11n-pose.pt")
+    ap.add_argument("--model", default="yolo11s-pose.pt")  # 12/10: n → s (손목·어깨를 더 잘 찾음, 약 2배 느림)
     ap.add_argument("--fill", type=int, default=0, help="자리가 이 수보다 적으면 가상 자리로 채움 (웹캠 테스트용)")
     ap.add_argument("--solo", type=int, default=0, help="노트북 혼자 테스트: 내 자리 크게 1개 + 옆에 빈 자리 N개")
     ap.add_argument("--grid", default="", help="화면을 칸으로 나눠 자리 생성. 예) 3x2 = 한 줄에 3명, 2줄")
@@ -353,7 +373,10 @@ def main():
                     help="노트북 혼자 테스트: 내 자리 크게 + 사람 없는 곳에 작은 빈 자리 N개 (자동 배치)")
     ap.add_argument("--live", action="store_true", help="웹캠 화면을 보면서 각도를 맞춘 뒤 Enter 로 그 화면 사용")
     ap.add_argument("--no-show", action="store_true", help="화면 없이 자동 생성만 (테스트용)")
+    ap.add_argument("--no-blur", action="store_true", help="각도 맞추는 화면에서 다른 사람 모자이크 안 함")
     args = ap.parse_args()
+    global BLUR_LIVE
+    BLUR_LIVE = not args.no_blur
     skip = tuple(int(v) for v in args.skip.split(",") if v.strip())
 
     frame = grab_frame(args.source, live=args.live and args.source.isdigit(), model_path=args.model,

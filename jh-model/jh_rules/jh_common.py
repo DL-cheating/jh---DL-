@@ -4,12 +4,15 @@ import numpy as np
 
 PERSON_CONF = 0.5   # 이 확률 이상인 사람만 사용
 KP_CONF = 0.5       # 이 확률 이상인 관절만 '보임'
-STAND_RATIO = 1.8   # 박스 높이가 너비의 이 배 이상이고 발목이 보이면 '서 있음'
+STAND_RATIO = 2.5   # 허벅지가 안 보일 때만 쓰는 예비 기준: 박스 높이가 너비의 이 배 이상 + 발목 보임 → '서 있음'
+THIGH_DROP = 0.6    # 무릎이 엉덩이보다 '몸통 길이 × 이 값' 이상 아래 + 허벅지가 세로 → '서 있음' (임의값)
 
 # COCO 관절 번호
 NOSE = 0
 L_SH, R_SH = 5, 6
 L_WR, R_WR = 9, 10
+L_HIP, R_HIP = 11, 12
+L_KNEE, R_KNEE = 13, 14
 L_ANK, R_ANK = 15, 16
 
 
@@ -96,6 +99,23 @@ class MoveCounter:
         self.pressed = False
 
 
+def is_standing(k, kc, box, conf=KP_CONF):
+    """서 있는지: 허벅지(엉덩이→무릎)가 세로로 길게 내려가 있으면 서 있음, 가로(앉음)면 아님.
+    멀리서 앉은 모습이 다리까지 다 보여도 '앉음'으로 봄 (12/10 멀리서 테스트에서 앉은 사람을 서 있다고 빼던 문제)"""
+    sh = [k[j][1] for j in (L_SH, R_SH) if kc[j] >= conf]
+    votes = []
+    for hip, knee in ((L_HIP, L_KNEE), (R_HIP, R_KNEE)):
+        if kc[hip] >= conf and kc[knee] >= conf and sh:
+            torso = max(1.0, k[hip][1] - min(sh))
+            dx, dy = k[knee][0] - k[hip][0], k[knee][1] - k[hip][1]
+            votes.append(dy > THIGH_DROP * torso and abs(dy) > 1.2 * abs(dx))
+    if votes:
+        return all(votes)
+    # 허벅지가 안 보이면(책상에 가려짐 등) 아주 길쭉하고 발목까지 보일 때만 서 있음
+    x1, y1, x2, y2 = box
+    return (y2 - y1) > STAND_RATIO * (x2 - x1) and max(kc[L_ANK], kc[R_ANK]) >= conf
+
+
 def person_list(r):
     """YOLO pose 결과 → 앉은 사람 목록 (서 있는 사람 제외)"""
     out = []
@@ -110,8 +130,8 @@ def person_list(r):
             continue
         x1, y1, x2, y2 = xyxy[i]
         k, kcf = kxy[i], kc[i]
-        if (y2 - y1) > STAND_RATIO * (x2 - x1) and max(kcf[L_ANK], kcf[R_ANK]) >= KP_CONF:
-            continue  # 키가 길고 발목까지 보이면 서 있는 사람(감독관 등)
+        if is_standing(k, kcf, (x1, y1, x2, y2)):
+            continue  # 서 있는 사람(감독관 등)
         # 자리 배정 기준점: 어깨 중간점 (안 보이면 박스 위쪽 1/3 지점)
         if kcf[L_SH] >= KP_CONF and kcf[R_SH] >= KP_CONF:
             anchor = ((k[L_SH][0] + k[R_SH][0]) / 2, (k[L_SH][1] + k[R_SH][1]) / 2)
@@ -120,6 +140,38 @@ def person_list(r):
         out.append({"box": (x1, y1, x2, y2), "area": (x2 - x1) * (y2 - y1),
                     "kxy": k, "kc": kcf, "anchor": anchor})
     return out
+
+
+ZOOM_H = 0.4      # 사람 키가 화면 높이의 이 비율보다 작으면(멀리 있음) 그 사람 부분만 잘라 크게 다시 봄
+ZOOM_IMGSZ = 640
+
+
+def zoom_refine(model, frame, people):
+    """멀리 있어 작게 나온 사람은 주변을 잘라 확대해서 관절을 다시 찾고, 더 확실한 관절로 바꿈.
+    (12/10 멀리서 테스트: 손목이 보이는 비율 78% → 84%, yolo11n 기준)"""
+    H, W = frame.shape[:2]
+    for p in people:
+        x1, y1, x2, y2 = p["box"]
+        bw, bh = x2 - x1, y2 - y1
+        if bh >= ZOOM_H * H:
+            continue
+        cx1, cy1 = int(max(0, x1 - 0.4 * bw)), int(max(0, y1 - 0.25 * bh))
+        cx2, cy2 = int(min(W, x2 + 0.4 * bw)), int(min(H, y2 + 0.25 * bh))
+        r = model(frame[cy1:cy2, cx1:cx2], imgsz=ZOOM_IMGSZ, verbose=False)[0]
+        if r.boxes is None or len(r.boxes) == 0 or r.keypoints is None:
+            continue
+        bx = r.boxes.xyxy.cpu().numpy()
+        mid = ((x1 + x2) / 2 - cx1, (y1 + y2) / 2 - cy1)
+        j = int(np.argmin([((b[0] + b[2]) / 2 - mid[0]) ** 2 + ((b[1] + b[3]) / 2 - mid[1]) ** 2 for b in bx]))
+        k2 = r.keypoints.xy[j].cpu().numpy() + np.array([cx1, cy1])
+        c2 = r.keypoints.conf[j].cpu().numpy() if r.keypoints.conf is not None else np.ones(len(k2))
+        better = c2 > p["kc"]
+        p["kxy"] = np.where(better[:, None], k2, p["kxy"])
+        p["kc"] = np.where(better, c2, p["kc"])
+        k, kc = p["kxy"], p["kc"]
+        if kc[L_SH] >= KP_CONF and kc[R_SH] >= KP_CONF:
+            p["anchor"] = ((k[L_SH][0] + k[R_SH][0]) / 2, (k[L_SH][1] + k[R_SH][1]) / 2)
+    return people
 
 
 def assign(people, seats):

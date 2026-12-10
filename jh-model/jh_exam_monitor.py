@@ -32,8 +32,8 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from jh_rules import jh_absent, jh_objects, jh_touch_clothes, jh_wrist_off  # noqa: E402
-from jh_rules.jh_common import Episode, MoveCounter, assign, fmt, person_list  # noqa: E402
+from jh_rules import jh_absent, jh_common, jh_objects, jh_touch_clothes, jh_wrist_off  # noqa: E402
+from jh_rules.jh_common import Episode, MoveCounter, assign, fmt, person_list, zoom_refine  # noqa: E402
 
 PREDICT_EVERY = 2     # 몇 프레임마다 AI를 돌릴지 (속도 조절)
 OBJ_EVERY = 10        # 물건 인식은 무거워서 더 드물게
@@ -47,6 +47,29 @@ ITEMS = [
     ("touch", jh_touch_clothes, jh_touch_clothes.TOUCH_SEC, "TOUCH", (0, 255, 255)),
     ("wrist", jh_wrist_off, jh_wrist_off.WRIST_SEC, "HANDS OFF", (255, 0, 255)),
 ]
+
+# --strict: 놓치지 않게 모든 기준을 느슨하게 (오탐은 늘어남). 전부 임의값
+STRICT = [
+    (jh_absent, "ABSENT_SEC", 1.5),
+    (jh_wrist_off, "WRIST_SEC", 1.0),
+    (jh_touch_clothes, "TOUCH_SEC", 0.8),
+    (jh_touch_clothes, "MOVE_PRESS_SEC", 0.1),
+    (jh_touch_clothes, "MOVE_RELEASE_SEC", 0.3),
+    (jh_touch_clothes, "SIDE", 0.3),
+    (jh_touch_clothes, "CHEST", 1.0),
+    (jh_touch_clothes, "WR_CONF", 0.3),
+    (jh_common, "GAP_SEC", 0.5),
+    (jh_objects, "OBJ_CONF", 0.1),
+]
+
+
+def apply_strict():
+    global ITEMS
+    for mod, name, v in STRICT:
+        print(f"[엄격] {mod.__name__.split('.')[-1]}.{name}: {getattr(mod, name)} → {v}")
+        setattr(mod, name, v)
+    ITEMS = [(k, m, {"absent": jh_absent.ABSENT_SEC, "touch": jh_touch_clothes.TOUCH_SEC,
+                     "wrist": jh_wrist_off.WRIST_SEC}[k], n, c) for k, m, _, n, c in ITEMS]
 
 
 def load_seats(seats_path, seating_path):
@@ -90,20 +113,34 @@ def main():
     ap.add_argument("--source", default="0", help="웹캠 번호, 영상 파일, 또는 사진 파일")
     ap.add_argument("--seats", default="seats.json")
     ap.add_argument("--seating", default="seating.csv")
-    ap.add_argument("--model", default="yolo11n-pose.pt")
+    ap.add_argument("--model", default="yolo11s-pose.pt")  # 12/10: n → s (손목·어깨를 더 잘 찾음, 약 2배 느림)
     ap.add_argument("--imgsz", type=int, default=1280, help="AI 입력 크기 (뒷줄이 작으면 크게)")
     ap.add_argument("--max-sec", type=float, default=0, help="이 시간(초) 뒤 자동 종료 (0 = 끄기 전까지)")
     ap.add_argument("--no-show", action="store_true", help="화면 없이 실행 (테스트용)")
     ap.add_argument("--blur-others", action="store_true",
                     help="노트북 혼자 테스트: 가장 가까운 사람(나)만 두고 다른 사람은 모자이크")
+    ap.add_argument("--only-me", action="store_true",
+                    help="노트북 혼자 테스트: 결과는 내 자리(가장 큰 책상)·나(가장 넓은 사람)만 (--blur-others 면 자동)")
+    ap.add_argument("--strict", action="store_true", help="엄격 모드: 짧고 애매한 행동도 다 잡기 (오탐 늘어남)")
+    ap.add_argument("--no-zoom", action="store_true", help="멀리 있는 사람 확대해서 다시 보기 끄기")
     ap.add_argument("--no-record", action="store_true", help="감독 화면 녹화 끄기")
     ap.add_argument("--no-objects", action="store_true", help="책상 위 물건 인식 끄기")
     args = ap.parse_args()
+    if args.strict:
+        apply_strict()
 
     from ultralytics import YOLO
 
     model = YOLO(args.model)
     seats = load_seats(args.seats, args.seating)
+    only_me = args.only_me or args.blur_others
+    if only_me:
+        # 모자이크한 다른 사람·빈 자리는 결과에서 빼고, 내 자리(가장 큰 책상)만 판정
+        def desk_area(s):
+            d = s["desk"]
+            return (d[2] - d[0]) * (d[3] - d[1])
+        seats = [max(seats, key=desk_area)]
+        print(f"[나만 판정] 결과는 내 자리 {seats[0]['id']} 만 (모자이크한 사람·빈 자리는 제외)")
     log = []
     eps = {s["id"]: {key: Episode(s, mod.NAME, sec, log) for key, mod, sec, _, _ in ITEMS} for s in seats}
     tc = jh_touch_clothes
@@ -160,7 +197,12 @@ def main():
             r = model(frame, imgsz=args.imgsz, verbose=False)[0]
             sk = r.plot(boxes=False, labels=False)  # 관절 뼈대만 그림
             blur_boxes = others_boxes(r) if args.blur_others else []
-            assigned = assign(person_list(r), seats)
+            people = person_list(r)
+            if not args.no_zoom:
+                people = zoom_refine(model, frame, people)
+            if only_me and people:
+                people = [max(people, key=lambda q: q["box"][2] - q["box"][0])]  # 가장 넓은 사람 = 나
+            assigned = assign(people, seats)
             zones = {}
             for s in seats:
                 p = assigned.get(s["id"])
@@ -297,42 +339,9 @@ def main():
         print(f"녹화: {video_path}")
 
     if not args.no_show:
-        en = {mod.NAME: name for _, mod, _, name, _ in ITEMS}
-        ec = {mod.NAME: color for _, mod, _, _, color in ITEMS}
-        en[tc.MOVE_NAME], ec[tc.MOVE_NAME] = "TOUCH MOVE", (0, 200, 200)
-        per_col, cols = 18, 2
-        shown_ev = log[: per_col * cols]
-        ev_rows = min(len(shown_ev), per_col)
-        H = 170 + 45 * len(summary) + 60 + 30 * max(ev_rows, 1) + 50
-        board = np.full((H, 1400, 3), 30, dtype=np.uint8)
-        title = f"RESULT   {started_str} ~ {time.strftime('%H:%M:%S') if live else ''}   ({fmt(t)})"
-        cv2.putText(board, title, (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
-        cv2.putText(board, "Seat   ExamNo        Away   HandsOff   Touch(moves)", (30, 100),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (180, 180, 180), 2)
-        for i, r in enumerate(summary):
-            row = (f"{r['seat_id']:<6} {(r['exam_no'] or '-'):<12}  {r['absent']:>3}   "
-                   f"{r['wrist_off_count']:>8}   {r['touch_count']:>5}({r['touch_moves']})")
-            flag = r["absent"] or r["touch_count"] or r["wrist_off_count"]
-            cv2.putText(board, row, (30, 145 + 45 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.75,
-                        (80, 80, 255) if flag else (200, 255, 200), 2)
-        y0 = 145 + 45 * len(summary) + 30
-        hdr = "EVENTS   seat  event        elapsed (clock)            sec"
-        cv2.putText(board, hdr, (30, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (180, 180, 180), 2)
-        if not log:
-            cv2.putText(board, "no events", (30, y0 + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (200, 200, 200), 1)
-        for i, row in enumerate(shown_ev):
-            sid, _, kind, a, b, dur = row[:6]
-            ck = f" ({clock(a)}~{clock(b)})" if live else ""
-            txt = f"{sid:<4} {en.get(kind, kind):<10} {a}~{b}{ck}  {dur:.1f}s"
-            x, y = 30 + 680 * (i // per_col), y0 + 32 + 30 * (i % per_col)
-            cv2.putText(board, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, ec.get(kind, (255, 255, 255)), 1)
-        if len(log) > len(shown_ev):
-            cv2.putText(board, f"+{len(log) - len(shown_ev)} more -> results/events_{stamp}.csv",
-                        (30, H - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (180, 180, 180), 1)
-        cv2.imshow("result  (any key to close)", board)
-        cv2.waitKey(0)
-        cv2.destroyAllWindows()
+        import jh_show_result  # 한국어 결과 창 (저장된 파일로 그림)
 
+        jh_show_result.show(stamp)
 
 if __name__ == "__main__":
     main()
