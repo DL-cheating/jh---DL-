@@ -1,9 +1,15 @@
 """
-책상 위 물건 인식 (시험지, 필기구, 수정테이프)
+책상 위 물건 인식 (시험지, 필기구, 수정도구)
 
 방법   : YOLO-World (글자로 찾을 물건을 알려 주면 학습 없이 찾는 모델)
 출력   : 자리별로 각 물건이 보인 시간(초) → 결과 파일에 기록, 화면에 박스 표시
-주의   : 노트는 '시험지'로 봄. 펜·수정테이프처럼 작은 물건은 놓칠 수 있음 (확인 필요)
+주의   : 노트는 '시험지'로 봄. 샤프·볼펜은 구분하지 않고 '필기구' 하나로 셈
+         수정테이프·지우개는 '수정도구' 하나로 셈
+         (지우개는 웹캠 테스트(12/10)에서 한 번도 안 잡힘 → 잘 안 잡히면 직접 학습 필요)
+오탐   : 휴대폰·지갑·상자를 시험지로 잘못 잡던 문제 → 이 물건들도 함께 찾게 해서
+         (헷갈림 방지용, 결과에는 안 셈) 같은 자리에서는 더 맞는 이름 하나만 남김
+
+혼자 확인: jh-model 폴더에서 python -m jh_rules.jh_objects   (캠으로 물건만 인식, q로 끝)
 """
 
 import cv2
@@ -11,20 +17,28 @@ import cv2
 WORLD_MODEL = "yolov8s-worldv2.pt"
 OBJ_CONF = 0.15     # 임의값. 너무 낮으면 엉뚱한 것도 잡고, 높으면 작은 물건을 놓침
 
-# 모델에 줄 영어 이름 → 우리 물건 이름
+# 모델에 줄 영어 이름 → 우리 물건 이름 (None = 헷갈림 방지용, 결과에 안 셈)
 PROMPTS = {
     "paper": "exam_paper",
     "notebook": "exam_paper",
-    "book": "exam_paper",
     "document": "exam_paper",
-    "pen": "pen",
+    "mechanical pencil": "pen",
     "pencil": "pen",
-    "correction tape": "correction_tape",
+    "ballpoint pen": "pen",
+    "pen": "pen",
+    "correction tape": "correction",
+    "eraser": "correction",
+    "cell phone": None,
+    "smartphone": None,
+    "wallet": None,
+    "box": None,
+    "laptop": None,
+    "keyboard": None,
 }
-KINDS = ["exam_paper", "pen", "correction_tape"]
+KINDS = ["exam_paper", "pen", "correction"]
 SHOW = {"exam_paper": ("EXAM PAPER", (255, 255, 255)),
         "pen": ("PEN", (0, 165, 255)),
-        "correction_tape": ("TAPE", (255, 0, 0))}
+        "correction": ("CORRECTION", (255, 0, 0))}
 
 
 def load(path=WORLD_MODEL):
@@ -37,13 +51,16 @@ def load(path=WORLD_MODEL):
 
 def detect(model, frame, imgsz=1280):
     """[(물건 이름, conf, [x1,y1,x2,y2]), ...]"""
-    r = model(frame, imgsz=imgsz, conf=OBJ_CONF, verbose=False)[0]
+    # agnostic_nms: 한 물건에 이름이 여러 개 붙으면 가장 확실한 이름 하나만 (휴대폰 vs 시험지)
+    r = model(frame, imgsz=imgsz, conf=OBJ_CONF, agnostic_nms=True, verbose=False)[0]
     out = []
     if r.boxes is None:
         return out
     names = list(PROMPTS)
     for c, cf, b in zip(r.boxes.cls.cpu().numpy(), r.boxes.conf.cpu().numpy(), r.boxes.xyxy.cpu().numpy()):
         kind, box = PROMPTS[names[int(c)]], [int(v) for v in b]
+        if kind is None:
+            continue  # 휴대폰 등: 시험지로 잘못 잡히지 않게 찾기만 하고 버림
         if any(k == kind and _iou(box, ob) > 0.6 for k, _, ob in out):
             continue  # 같은 물건을 이름만 달리 두 번 찾은 경우 (pen / pencil)
         out.append((kind, float(cf), box))
@@ -75,3 +92,36 @@ def draw(img, objs):
         name, c = SHOW[kind]
         cv2.rectangle(img, (b[0], b[1]), (b[2], b[3]), c, 2)
         cv2.putText(img, f"{name} {cf:.2f}", (b[0], max(20, b[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, c, 2)
+
+
+if __name__ == "__main__":
+    # 캠으로 물건 인식만 확인: 화면에 박스, 끝나면 물건별로 보인 비율
+    import time
+
+    m = load()
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+    seen, n, t0 = {k: 0 for k in KINDS}, 0, time.time()
+    win = "objects  (q / Esc to stop)"
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(win, 1280, 720)
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        objs = detect(m, f)
+        n += 1
+        for k in {k for k, _, _ in objs}:
+            seen[k] += 1
+        draw(f, objs)
+        cv2.putText(f, f"{time.time() - t0:5.1f}s", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+        cv2.imshow(win, f)
+        k = cv2.waitKey(1) & 0xFF
+        if k in (ord("q"), ord("Q"), 27) or cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+            break
+    cap.release()
+    cv2.destroyAllWindows()
+    print(f"화면 {n}장 중 물건이 보인 비율")
+    for k in KINDS:
+        print(f"  {SHOW[k][0]:<11} {seen[k]:>4}장  ({100 * seen[k] / max(n, 1):.0f}%)")

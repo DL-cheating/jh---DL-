@@ -6,7 +6,7 @@
   jh_rules/jh_absent.py        1) 자리비움 (0/1)
   jh_rules/jh_wrist_off.py     2) 손목 책상 위에 없음 (횟수)
   jh_rules/jh_touch_clothes.py 3) 옷(얼굴 밑) 만지기 (횟수)
-  jh_rules/jh_objects.py       + 책상 위 물건 (시험지, 필기구, 수정테이프)
+  jh_rules/jh_objects.py       + 책상 위 물건 (시험지, 필기구, 수정도구)
 
 먼저 jh_seat_setup.py 로 seats.json(책상 영역)과 seating.csv(수험번호)를 만들어야 합니다.
 
@@ -37,6 +37,7 @@ from jh_rules.jh_common import Episode, MoveCounter, assign, fmt, person_list  #
 
 PREDICT_EVERY = 2     # 몇 프레임마다 AI를 돌릴지 (속도 조절)
 OBJ_EVERY = 10        # 물건 인식은 무거워서 더 드물게
+CLIP_PAD = 10         # 결과 영상 구간: 행동 앞뒤로 몇 초씩 (프론트 문서 기준)
 REC_FPS = 10          # 웹캠 녹화 초당 장면 수
 STOP_FILE = "STOP"    # 이 이름의 파일이 생기면 결과 저장 후 종료 (키가 안 먹을 때)
 
@@ -96,7 +97,7 @@ def main():
     ap.add_argument("--blur-others", action="store_true",
                     help="노트북 혼자 테스트: 가장 가까운 사람(나)만 두고 다른 사람은 모자이크")
     ap.add_argument("--no-record", action="store_true", help="감독 화면 녹화 끄기")
-    ap.add_argument("--no-objects", action="store_true", help="시험지·필기구·수정테이프 인식 끄기")
+    ap.add_argument("--no-objects", action="store_true", help="책상 위 물건 인식 끄기")
     args = ap.parse_args()
 
     from ultralytics import YOLO
@@ -110,7 +111,7 @@ def main():
     obj_model = None
     if not args.no_objects and os.path.exists(jh_objects.WORLD_MODEL):
         obj_model = jh_objects.load()
-        print("[물건 인식] 시험지, 필기구, 수정테이프 켜짐")
+        print("[물건 인식] 시험지, 필기구, 수정도구 켜짐")
     obj_sec = {s["id"]: {k: 0.0 for k in jh_objects.KINDS} for s in seats}
     objs, obj_last_t = [], None
 
@@ -247,6 +248,11 @@ def main():
         m, sec_ = mmss.split(":")
         return time.strftime("%H:%M:%S", time.localtime(started_wall + int(m) * 60 + int(sec_)))
 
+    def mmss(x):
+        m, sec_ = x.split(":")
+        return int(m) * 60 + int(sec_)
+
+    dur = t
     summary = []
     for s in seats:
         e = eps[s["id"]]
@@ -265,8 +271,13 @@ def main():
                    "seats": summary}, f, ensure_ascii=False, indent=2)
     with open(f"results/events_{stamp}.csv", "w", encoding="utf-8-sig", newline="") as f:
         wr = csv.writer(f)
-        wr.writerow(["seat_id", "exam_no", "event", "start", "end", "sec", "clock_start", "clock_end"])
-        wr.writerows([row + [clock(row[3]), clock(row[4])] for row in log])
+        # 영상 구간 위치: 녹화 파일 이름 + 행동 시작 10초 전 ~ 끝 10초 후 (프론트 결과 리포트 재생용)
+        vname = os.path.basename(video_path) if writer is not None else ""
+        wr.writerow(["seat_id", "exam_no", "event", "start", "end", "sec", "clock_start", "clock_end",
+                     "video", "clip_start", "clip_end"])
+        wr.writerows([row + [clock(row[3]), clock(row[4]), vname,
+                             fmt(max(0, mmss(row[3]) - CLIP_PAD)), fmt(min(dur, mmss(row[4]) + CLIP_PAD))]
+                      for row in log])
 
     print("\n================ 결과 ================")
     print(f"시작 {started_str}, 길이 {fmt(t)}")
@@ -277,10 +288,10 @@ def main():
               f"{r['wrist_off_count']}회 ({r['wrist_off_sec']:.0f}s)    "
               f"{r['touch_count']}회 ({r['touch_sec']:.0f}s) / 동작 {r['touch_moves']}회")
     if obj_model:
-        print("물건이 보인 시간(초)  시험지 / 필기구 / 수정테이프")
+        print("물건이 보인 시간(초)  시험지 / 필기구 / 수정도구")
         for r in summary:
             o = r["objects_sec"]
-            print(f"{r['seat_id']:<6}{o['exam_paper']:.0f} / {o['pen']:.0f} / {o['correction_tape']:.0f}")
+            print(f"{r['seat_id']:<6}" + " / ".join(f"{o[k]:.0f}" for k in jh_objects.KINDS))
     print(f"저장: results/summary_{stamp}.json, results/events_{stamp}.csv")
     if writer is not None:
         print(f"녹화: {video_path}")
