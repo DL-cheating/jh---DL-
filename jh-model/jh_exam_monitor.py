@@ -2,16 +2,16 @@
 다인원(4~6명) 시험 감독 - 3번 담당 항목 실행 파일
 
 칠판 위 정면 카메라 1대로 여러 명을 동시에 보면서 자리마다 판정합니다.
-항목별 판정 규칙은 rules/ 폴더에 있습니다.
-  rules/absent.py        1) 자리비움 (0/1)
-  rules/wrist_off.py     2) 손목 책상 위에 없음 (횟수)
-  rules/touch_clothes.py 3) 옷(얼굴 밑) 만지기 (횟수)
+항목별 판정 규칙은 jh_rules/ 폴더에 있습니다.
+  jh_rules/jh_absent.py        1) 자리비움 (0/1)
+  jh_rules/jh_wrist_off.py     2) 손목 책상 위에 없음 (횟수)
+  jh_rules/jh_touch_clothes.py 3) 옷(얼굴 밑) 만지기 (횟수)
 
-먼저 seat_setup.py 로 seats.json(책상 영역)과 seating.csv(수험번호)를 만들어야 합니다.
+먼저 jh_seat_setup.py 로 seats.json(책상 영역)과 seating.csv(수험번호)를 만들어야 합니다.
 
 실행 예
-    python exam_monitor.py                       # 웹캠 0번 실시간
-    python exam_monitor.py --source mock.mp4     # 녹화 영상 분석
+    python jh_exam_monitor.py                       # 웹캠 0번 실시간
+    python jh_exam_monitor.py --source mock.mp4     # 녹화 영상 분석
 조작
     q : 종료 → 결과 화면 + results/ 폴더에 결과 저장
     s : 현재 화면 저장 (saved_frames/)
@@ -28,16 +28,16 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rules import absent, touch_clothes, wrist_off  # noqa: E402
-from rules.common import Episode, assign, fmt, person_list  # noqa: E402
+from jh_rules import jh_absent, jh_touch_clothes, jh_wrist_off  # noqa: E402
+from jh_rules.jh_common import Episode, assign, fmt, person_list  # noqa: E402
 
 PREDICT_EVERY = 2     # 몇 프레임마다 AI를 돌릴지 (속도 조절)
 
 # 항목 목록: (키, 규칙 모듈, 기준 시간, 화면 표시 이름, 색)
 ITEMS = [
-    ("absent", absent, absent.ABSENT_SEC, "AWAY", (0, 0, 255)),
-    ("touch", touch_clothes, touch_clothes.TOUCH_SEC, "TOUCH", (0, 255, 255)),
-    ("wrist", wrist_off, wrist_off.WRIST_SEC, "HANDS OFF", (255, 0, 255)),
+    ("absent", jh_absent, jh_absent.ABSENT_SEC, "AWAY", (0, 0, 255)),
+    ("touch", jh_touch_clothes, jh_touch_clothes.TOUCH_SEC, "TOUCH", (0, 255, 255)),
+    ("wrist", jh_wrist_off, jh_wrist_off.WRIST_SEC, "HANDS OFF", (255, 0, 255)),
 ]
 
 
@@ -119,7 +119,7 @@ def main():
                 for key, mod, _, _, _ in ITEMS:
                     eps[s["id"]][key].update(mod.judge(p, s), t)
                 if p is not None:
-                    zones[s["id"]] = touch_clothes.zone(p)
+                    zones[s["id"]] = jh_touch_clothes.zone(p)
 
         show = sk.copy() if sk is not None else frame.copy()
         alerts = []

@@ -5,7 +5,7 @@
   WRIST_SEC 이상 이어지면 1회.
 """
 
-from .common import KP_CONF, L_WR, R_WR
+from .jh_common import KP_CONF, L_WR, R_WR
 
 NAME = "손목 책상 밖"
 WRIST_SEC = 2.0

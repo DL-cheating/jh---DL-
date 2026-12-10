@@ -22,7 +22,7 @@
 
 모든 판정은 `yolo11n-pose` (COCO 사람 + 관절 17개) 결과에 규칙을 얹어서 합니다.
 
-| 항목 | 규칙 | 기준값 (`rules/` 항목별 파일 위쪽) |
+| 항목 | 규칙 | 기준값 (`jh_rules/` 항목별 파일 위쪽) |
 |---|---|---|
 | 자리비움 | 자리 영역에 앉은 사람(어깨 중간점 기준)이 없음 | `ABSENT_SEC = 3.0` 초 이상 → 판정 1 |
 | 손목 책상 위에 없음 | 양 손목이 모두 책상 영역 아래이거나 가려져 안 보임 | `WRIST_SEC = 2.0` 초 이상 → 1회 |
@@ -36,15 +36,15 @@
 
 1. **좌석 등록** (시험 전 1번)
    ```
-   python seat_setup.py              # 웹캠 화면에서 책상을 마우스로 드래그 → s 로 저장
-   python seat_setup.py --auto       # 앉은 사람 위치로 자동 생성 (확인 후 s)
+   python jh_seat_setup.py              # 웹캠 화면에서 책상을 마우스로 드래그 → s 로 저장
+   python jh_seat_setup.py --auto       # 앉은 사람 위치로 자동 생성 (확인 후 s)
    ```
    → `seats.json`(책상·자리 영역), `seating.csv`(배치도 틀), `seats_preview.jpg` 생성
 2. **배치도 채우기**: `seating.csv` 의 `exam_no`, `name` 칸에 수험번호·이름 입력
 3. **감독 실행**
    ```
-   python exam_monitor.py                    # 웹캠 실시간
-   python exam_monitor.py --source mock.mp4  # 녹화 영상 분석
+   python jh_exam_monitor.py                    # 웹캠 실시간
+   python jh_exam_monitor.py --source mock.mp4  # 녹화 영상 분석
    ```
    - 자리마다 네모 + 수험번호 + `A(자리비움) T(옷 만지기) W(손목)` 횟수 표시
    - 경고 시 해당 자리 네모 색이 바뀌고 왼쪽 위에 경고 문구 표시
@@ -64,22 +64,22 @@
 ```
 jh---DL-/
 ├── jh-model/          (병합 대상)
-│   ├── seat_setup.py      좌석 등록 (시험 전)
-│   ├── exam_monitor.py    다인원 감독 실행 (화면, 경고, 결과 저장)
-│   ├── rules/             항목별 판정 규칙
-│   │   ├── common.py          공통 (사람 찾기, 자리 배정, 횟수 세기)
-│   │   ├── absent.py          1) 자리비움 (0/1)
-│   │   ├── wrist_off.py       2) 손목 책상 위에 없음 (횟수)
-│   │   └── touch_clothes.py   3) 옷(얼굴 밑) 만지기 (횟수)
+│   ├── jh_seat_setup.py      좌석 등록 (시험 전)
+│   ├── jh_exam_monitor.py    다인원 감독 실행 (화면, 경고, 결과 저장)
+│   ├── jh_rules/             항목별 판정 규칙
+│   │   ├── jh_common.py          공통 (사람 찾기, 자리 배정, 횟수 세기)
+│   │   ├── jh_absent.py          1) 자리비움 (0/1)
+│   │   ├── jh_wrist_off.py       2) 손목 책상 위에 없음 (횟수)
+│   │   └── jh_touch_clothes.py   3) 옷(얼굴 밑) 만지기 (횟수)
 │   ├── jh-data/
 │   │   ├── images/    사진 (클래스별 하위 폴더)
 │   │   └── yolo/      YOLO 데이터
 │   ├── models/        학습 결과 (.pt, classes.txt)
-│   ├── train.py
-│   ├── predict.py
-│   └── notes.md
+│   ├── jh_train.py
+│   ├── jh_predict.py
+│   └── jh_notes.md
 └── webcam/            (병합 제외) 노트북 웹캠 1인 테스트
-    ├── webcam_test.py
+    ├── jh_webcam_test.py
     └── saved_frames/  오분류 프레임 저장
 ```
 

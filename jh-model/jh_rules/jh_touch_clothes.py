@@ -6,7 +6,7 @@
   상반신을 잘라 이미지 분류 모델로 다시 확인 (아직 안 만듦, 데이터 필요)
 """
 
-from .common import KP_CONF, L_SH, L_WR, NOSE, R_SH, R_WR, inside
+from .jh_common import KP_CONF, L_SH, L_WR, NOSE, R_SH, R_WR, inside
 
 NAME = "옷 만지기"
 TOUCH_SEC = 2.0

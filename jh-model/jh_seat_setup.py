@@ -5,9 +5,9 @@
 같이 seating.csv (자리번호 ↔ 수험번호 배치도) 틀도 만들어 줍니다.
 
 실행 예
-    python seat_setup.py                     # 웹캠 0번 화면에서 직접 그리기
-    python seat_setup.py --source class.jpg  # 사진에서 그리기
-    python seat_setup.py --auto              # AI가 앉은 사람 위치로 자동 생성 (확인 후 저장)
+    python jh_seat_setup.py                     # 웹캠 0번 화면에서 직접 그리기
+    python jh_seat_setup.py --source class.jpg  # 사진에서 그리기
+    python jh_seat_setup.py --auto              # AI가 앉은 사람 위치로 자동 생성 (확인 후 저장)
 
 직접 그리기 조작
     마우스 드래그 : 책상 영역(책상 윗면) 그리기 → 자리 1, 2, 3 ... 순서로 번호가 붙음
