@@ -70,33 +70,111 @@ class Episode:
 class MoveCounter:
     """반복 동작 세기: 손이 영역에 '들어왔다 떨어진' 횟수.
     press_sec 이상 들어와 있으면 1회, release_sec 이상 떨어져야 다음 회를 셀 수 있음.
-    (release_sec 보다 짧게 떨어진 건 관절 깜빡임으로 보고 같은 동작으로 봄)"""
+    (release_sec 보다 짧게 떨어진 건 관절 깜빡임으로 보고 같은 동작으로 봄)
+    12/11: 판정 간격이 press_sec 보다 길면 한 장면만 닿아도 1회로 셈 (예전엔 두 장면 연속이어야 해서 짧은 터치를 놓침),
+           '영역 밖'이 release_miss 장면 연속이어야 뗀 것으로 봄 (한 장면만 놓쳐도 쪼개지던 것 막기)"""
 
-    def __init__(self, seat, kind, press_sec, release_sec, log):
+    def __init__(self, seat, kind, press_sec, release_sec, log, long_sec=None, long_kind=None, release_miss=1):
         self.seat, self.kind, self.log = seat, kind, log
+        self.long_sec, self.long_kind = long_sec, long_kind  # 이 시간 이상 닿아 있었으면 long_kind 로 기록
+        self.long = 0
         self.press_sec, self.release_sec = press_sec, release_sec
+        self.release_miss, self.miss = release_miss, 0
         self.since = self.last_in = None
+        self.prev_t = None
         self.pressed = False
         self.count = 0
 
     def update(self, cond, t):
+        step = 0.0 if self.prev_t is None else t - self.prev_t  # 이번 판정이 대표하는 시간
+        self.prev_t = t
         if cond:
+            self.miss = 0
             if self.since is None:
                 self.since = t
             self.last_in = t
-            if not self.pressed and t - self.since >= self.press_sec:
+            if not self.pressed and (t - self.since) + step >= self.press_sec:
                 self.pressed = True
                 self.count += 1
-        elif self.since is not None and t - self.last_in >= self.release_sec:
-            self.close()
+        elif self.since is not None:
+            self.miss += 1
+            if t - self.last_in >= self.release_sec and self.miss >= self.release_miss:
+                self.close()
 
     def close(self, t=None):
         if self.pressed:
             dur = self.last_in - self.since
-            self.log.append([self.seat["id"], self.seat["exam_no"], self.kind,
+            kind = self.kind
+            if self.long_sec is not None and dur >= self.long_sec:
+                kind = self.long_kind
+                self.long += 1
+            self.log.append([self.seat["id"], self.seat["exam_no"], kind,
                              fmt(self.since), fmt(self.last_in), round(dur, 1)])
         self.since = self.last_in = None
         self.pressed = False
+        self.miss = 0
+
+
+def open_cam(source, w=1920, h=1080):
+    """웹캠 번호 / 영상 파일 열기. 웹캠은 DirectShow 를 먼저 씀
+    (12/11: USB 웹캠 C920 을 기본 방식(MSMF)으로 열면 첫 화면 뒤 'can't grab frame' 으로 멈춤)"""
+    import cv2
+    if not str(source).isdigit():
+        return cv2.VideoCapture(source)
+    for api in (cv2.CAP_DSHOW, cv2.CAP_MSMF):
+        cap = cv2.VideoCapture(int(source), api)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+            ok = any(cap.read()[0] for _ in range(5))
+            if ok:
+                return cap
+        cap.release()
+    return cv2.VideoCapture(int(source))
+
+
+def face_box(p, conf=0.3):
+    """예비용 얼굴 네모: 자세 관절(코·눈·귀)로 대략 계산.
+    얼굴 담당 결과가 없거나 얼굴을 놓쳤을 때 화면 테두리가 비지 않게 쓰는 용도."""
+    if p is None:
+        return None
+    k, kc = p["kxy"], p["kc"]
+    pts = [k[j] for j in range(5) if kc[j] >= conf]  # 0 코, 1·2 눈, 3·4 귀
+    if not pts:
+        return None
+    xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+    ws = []
+    if kc[3] >= conf and kc[4] >= conf:
+        ws.append(abs(k[3][0] - k[4][0]) * 1.1)
+    if kc[1] >= conf and kc[2] >= conf:
+        ws.append(abs(k[1][0] - k[2][0]) * 2.4)
+    if kc[L_SH] >= conf and kc[R_SH] >= conf:
+        ws.append(abs(k[L_SH][0] - k[R_SH][0]) * 0.45)
+    w = max(ws) if ws else (p["box"][2] - p["box"][0]) * 0.3
+    h = w * 1.3
+    cx = sum(xs) / len(xs)
+    cy = k[NOSE][1] if kc[NOSE] >= conf else sum(ys) / len(ys)
+    return [int(cx - w / 2), int(cy - 0.6 * h), int(cx + w / 2), int(cy + 0.4 * h)]
+
+
+def behaviors(rows):
+    """좌석 하나의 사건 목록 → 행동별 횟수 + 타임스탬프 (12/10 결정: 행동마다 좌석별로 횟수와 시간 기록)
+    rows: dict(event, start, end, sec, clock_start, clock_end)
+    옷 만지기 = 닿을 때마다 1회, 잠깐 닿음 '터치' / 오래 만짐 '만짐' 으로 나눠서 (12/11)"""
+    def times(name, **extra):
+        return [dict({"start": r["start"], "end": r["end"], "sec": float(r["sec"]),
+                      "clock_start": r.get("clock_start", ""), "clock_end": r.get("clock_end", "")}, **extra)
+                for r in rows if r["event"] == name]
+
+    ab, wr = times("자리비움"), times("손목 책상 밖")
+    tap, hold = times("옷 만지기(터치)", kind="터치"), times("옷 만지기(만짐)", kind="만짐")
+    return {
+        "자리비움": {"value": 1 if ab else 0, "count": len(ab), "times": ab},
+        "손목 책상 밖": {"count": len(wr), "times": wr},
+        "옷 만지기": {"count": len(tap) + len(hold), "touch": len(tap), "hold": len(hold),
+                   "times": sorted(tap + hold, key=lambda x: x["start"])},
+    }
 
 
 def is_standing(k, kc, box, conf=KP_CONF):
@@ -143,13 +221,15 @@ def person_list(r):
 
 
 ZOOM_H = 0.4      # 사람 키가 화면 높이의 이 비율보다 작으면(멀리 있음) 그 사람 부분만 잘라 크게 다시 봄
-ZOOM_IMGSZ = 640
+ZOOM_IMGSZ = 416      # 12/11: 640 → 416 (속도 164ms → 89ms, 손목 확실도는 비슷)
 
 
 def zoom_refine(model, frame, people):
     """멀리 있어 작게 나온 사람은 주변을 잘라 확대해서 관절을 다시 찾고, 더 확실한 관절로 바꿈.
-    (12/10 멀리서 테스트: 손목이 보이는 비율 78% → 84%, yolo11n 기준)"""
+    (12/10 멀리서 테스트: 손목이 보이는 비율 78% → 84%, yolo11n 기준)
+    12/11: 잘라낸 사람들을 한 번에 묶어서 AI 에 넣음 (사람마다 따로 넣으면 사람 수만큼 느려짐)"""
     H, W = frame.shape[:2]
+    todo = []
     for p in people:
         x1, y1, x2, y2 = p["box"]
         bw, bh = x2 - x1, y2 - y1
@@ -157,7 +237,12 @@ def zoom_refine(model, frame, people):
             continue
         cx1, cy1 = int(max(0, x1 - 0.4 * bw)), int(max(0, y1 - 0.25 * bh))
         cx2, cy2 = int(min(W, x2 + 0.4 * bw)), int(min(H, y2 + 0.25 * bh))
-        r = model(frame[cy1:cy2, cx1:cx2], imgsz=ZOOM_IMGSZ, verbose=False)[0]
+        todo.append((p, cx1, cy1, frame[cy1:cy2, cx1:cx2]))
+    if not todo:
+        return people
+    results = model([c for _, _, _, c in todo], imgsz=ZOOM_IMGSZ, verbose=False)
+    for (p, cx1, cy1, _), r in zip(todo, results):
+        x1, y1, x2, y2 = p["box"]
         if r.boxes is None or len(r.boxes) == 0 or r.keypoints is None:
             continue
         bx = r.boxes.xyxy.cpu().numpy()
@@ -175,13 +260,22 @@ def zoom_refine(model, frame, people):
 
 
 def assign(people, seats):
-    """자리 영역 안에 기준점이 있는 사람을 그 자리에 배정 (자리당 1명, 큰 사람 우선)"""
-    taken, result = set(), {}
-    for s in seats:
-        cands = [(p["area"], i) for i, p in enumerate(people)
-                 if i not in taken and inside(p["anchor"], s["zone"])]
-        if cands:
-            _, i = max(cands)
-            taken.add(i)
-            result[s["id"]] = people[i]
+    """자리 영역 안에 기준점(어깨 중간)이 있는 사람을 그 자리에 배정 (자리당 1명, 사람당 1자리).
+    12/11: 4명 이상이면 앞줄 사람 영역이 뒷줄까지 겹침 → 영역 안 후보 중 책상 윗면 가운데에 가장 가까운 짝부터 배정
+    (예전: 자리 순서대로 '가장 큰 사람' → 앞줄 큰 사람이 뒷줄 자리에 잡힐 수 있었음)"""
+    pairs = []
+    for si, s in enumerate(seats):
+        x1, top, x2, _ = s["desk"]
+        cx, w = (x1 + x2) / 2, max(1.0, x2 - x1)
+        for pi, p in enumerate(people):
+            if inside(p["anchor"], s["zone"]):
+                ax, ay = p["anchor"]
+                pairs.append((((ax - cx) / w) ** 2 + ((ay - top) / w) ** 2, si, pi))
+    used_s, used_p, result = set(), set(), {}
+    for _, si, pi in sorted(pairs):
+        if si in used_s or pi in used_p:
+            continue
+        used_s.add(si)
+        used_p.add(pi)
+        result[seats[si]["id"]] = people[pi]
     return result

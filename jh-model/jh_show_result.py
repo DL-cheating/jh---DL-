@@ -27,9 +27,11 @@ FONT_B = "C:/Windows/Fonts/malgunbd.ttf"
 # 사건 이름 → (화면 이름, 색 RGB)
 EV = {"자리비움": ("자리비움", (255, 90, 90)),
       "손목 책상 밖": ("손목 책상 밖", (255, 90, 255)),
-      "옷 만지기": ("옷 만지기 (덩어리)", (255, 230, 60)),
-      "옷 만지기 동작": ("옷 만지기 동작", (120, 210, 210))}
-OBJ = {"exam_paper": "시험지", "pen": "필기구", "correction": "수정도구"}
+      "옷 만지기(터치)": ("옷 만지기 (터치)", (255, 230, 60)),
+      "옷 만지기(만짐)": ("옷 만지기 (만짐)", (255, 170, 40)),
+      # 12/11 이전 결과 파일용
+      "옷 만지기": ("옷 만지기 덩어리(참고)", (150, 150, 110)),
+      "옷 만지기 동작": ("옷 만지기", (255, 230, 60))}
 
 
 def _font(size, bold=False):
@@ -46,8 +48,7 @@ def render(sm, ev):
     shown = ev[: per_col * cols]
     rows = min(len(shown), per_col)
     W = 1500
-    has_obj = any(s.get("objects_sec") for s in seats)
-    H = 150 + 52 * len(seats) + (40 + 40 * len(seats) if has_obj else 0) + 70 + 34 * max(rows, 1) + 60
+    H = 150 + 52 * len(seats) + 70 + 34 * max(rows, 1) + 60
     img = Image.new("RGB", (W, H), (30, 30, 30))
     d = ImageDraw.Draw(img)
     f_t, f_h, f_r, f_e = _font(34, True), _font(24, True), _font(26), _font(21)
@@ -62,7 +63,7 @@ def render(sm, ev):
 
     y = 110
     cx = [30, 130, 300, 470, 680]
-    for x, h in zip(cx, ["좌석", "수험번호", "자리비움", "손목 책상 밖", "옷 만지기  덩어리 (동작)"]):
+    for x, h in zip(cx, ["좌석", "수험번호", "자리비움", "손목 책상 밖", "옷 만지기 (터치 · 만짐)"]):
         d.text((x, y), h, font=f_h, fill=(180, 180, 180))
     y += 42
     for s in seats:
@@ -71,20 +72,11 @@ def render(sm, ev):
         vals = [s["seat_id"], s.get("exam_no") or "-",
                 f"{'O' if s['absent'] else 'X'}  ({s.get('absent_sec', 0):.0f}초)",
                 f"{s['wrist_off_count']}회  ({s.get('wrist_off_sec', 0):.0f}초)",
-                f"{s['touch_count']}회  ({s.get('touch_moves', '-')}회)   {s.get('touch_sec', 0):.0f}초"]
+                (f"{s['touch_count']}회  (터치 {s['touch_tap']} · 만짐 {s['touch_hold']})" if "touch_tap" in s
+                 else f"{s.get('touch_moves', '-')}회  (덩어리 {s['touch_count']}회)")]
         for x, v in zip(cx, vals):
             d.text((x, y), str(v), font=f_r, fill=c)
         y += 52
-
-    if has_obj:
-        y += 10
-        d.text((30, y), "책상 위 물건이 보인 시간", font=f_h, fill=(180, 180, 180))
-        y += 40
-        for s in seats:
-            o = s.get("objects_sec") or {}
-            txt = f"{s['seat_id']}    " + "    ".join(f"{OBJ.get(k, k)} {v:.0f}초" for k, v in o.items())
-            d.text((30, y), txt, font=f_e, fill=(200, 200, 200))
-            y += 40
 
     y += 20
     d.text((30, y), "감지 기록   좌석   행동            시험 시간 (실제 시각)          길이", font=f_h, fill=(180, 180, 180))

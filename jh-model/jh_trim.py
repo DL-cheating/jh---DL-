@@ -4,7 +4,6 @@
 녹화 N초부터를 '시험 시작'으로 보고, 그 전 사건은 빼고 시간을 N초만큼 당겨서 다시 셉니다.
   - 새 파일: results/summary_<시간>_from<N>.json, results/events_<시간>_from<N>.csv
   - clock(실제 시각)과 video·clip(녹화 파일 안 위치)은 그대로 둠 (녹화 파일은 안 자름)
-  - 물건이 보인 시간(objects_sec)은 다시 셀 수 없어서 전체 녹화 기준 그대로
 
 실행 예
     python jh_trim.py 20261210_160000 --from 35      # 35초부터
@@ -18,6 +17,10 @@ import csv
 import glob
 import json
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from jh_rules.jh_common import behaviors  # noqa: E402
 
 
 def sec(x):
@@ -74,17 +77,20 @@ def main():
         def pick(name):
             return [r for r in ev if r["event"] == name]
 
-        ab, wr, tc, mv = pick("자리비움"), pick("손목 책상 밖"), pick("옷 만지기"), pick("옷 만지기 동작")
+        ab, wr = pick("자리비움"), pick("손목 책상 밖")
+        tap, hold = pick("옷 만지기(터치)"), pick("옷 만지기(만짐)")
         s.update({
             "absent": 1 if ab else 0, "absent_count": len(ab),
             "absent_sec": round(sum(float(r["sec"]) for r in ab), 1),
             "wrist_off_count": len(wr), "wrist_off_sec": round(sum(float(r["sec"]) for r in wr), 1),
-            "touch_count": len(tc), "touch_sec": round(sum(float(r["sec"]) for r in tc), 1),
-            "touch_moves": len(mv),
+            "touch_count": len(tap) + len(hold), "touch_tap": len(tap), "touch_hold": len(hold),
+            "behaviors": behaviors(ev),
         })
     sm["trimmed_from_sec"] = n
     sm["duration_sec"] = round(max(0.0, sm.get("duration_sec", 0) - n), 1)
-    sm["note"] = f"녹화 {fmt(n)}부터를 시험 시작으로 봄. objects_sec 는 전체 녹화 기준"
+    sm["note"] = f"녹화 {fmt(n)}부터를 시험 시작으로 봄"
+    for st in sm.get("seats", []):
+        st.pop("objects_sec", None)
 
     tag = f"{stamp}_from{int(n)}" + (f"_{'_'.join(sorted(only))}" if only else "")
     with open(os.path.join(args.dir, f"summary_{tag}.json"), "w", encoding="utf-8") as f:
@@ -99,7 +105,7 @@ def main():
     for s in sm["seats"]:
         print(f"{s['seat_id']:<6} {s['absent']} ({s['absent_sec']:.0f}s)   "
               f"{s['wrist_off_count']}회 ({s['wrist_off_sec']:.0f}s)   "
-              f"{s['touch_count']}회 ({s['touch_sec']:.0f}s) / 동작 {s['touch_moves']}회")
+              f"{s['touch_count']}회 (터치 {s['touch_tap']} · 만짐 {s['touch_hold']})")
     print(f"저장: {args.dir}/summary_{tag}.json, {args.dir}/events_{tag}.csv")
 
 

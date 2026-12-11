@@ -3,6 +3,8 @@
 
     python jh_launch.py me        각도 맞추고 녹화 (나만 판정, 모자이크 없음)
     python jh_launch.py quick     지난 자리 그대로 바로 녹화 (나만)
+    python jh_launch.py collect_touch  학습용 녹화 2번 옷 만지기
+    python jh_launch.py collect_desk   학습용 녹화 3번 책상 밑 손 (높은 각도)
     python jh_launch.py multi     보이는 사람마다 자리 만들고 모두 판정
     python jh_launch.py result    가장 최근 결과 창 + 결과 폴더
     python jh_launch.py trim      가장 최근 녹화에서 앞부분 빼고 결과 보기
@@ -33,12 +35,32 @@ def banner(*lines):
     print("=" * 50)
 
 
+def pick_cam():
+    """연결된 웹캠 찾기. 2개 이상이면 번호를 고름 (Enter = 마지막 번호, 보통 새로 꽂은 USB 캠)"""
+    os.environ["OPENCV_LOG_LEVEL"] = "FATAL"  # 없는 캠 번호 오류 메시지 숨김
+    os.environ["OPENCV_VIDEOIO_PRIORITY_OBSENSOR"] = "0"
+    import cv2
+    found = []
+    for i in range(4):
+        c = cv2.VideoCapture(i)
+        ok = c.isOpened() and c.read()[0]
+        c.release()
+        if ok:
+            found.append(i)
+    if len(found) <= 1:
+        return str(found[0]) if found else "0"
+    print("연결된 웹캠: " + ", ".join(f"{i}번" for i in found) + "  (0번 = 보통 노트북 내장 캠)")
+    a = input(f"쓸 캠 번호 (그냥 Enter = {found[-1]}번) : ").strip()
+    return a if a.isdigit() and int(a) in found else str(found[-1])
+
+
 def seats_then_monitor(setup_args, monitor_args):
     if os.path.exists("seating.csv"):
         os.remove("seating.csv")
-    if run("jh_seat_setup.py", *setup_args) != 0:
+    cam = pick_cam()
+    if run("jh_seat_setup.py", "--source", cam, *setup_args) != 0:
         return
-    run("jh_exam_monitor.py", *monitor_args)
+    run("jh_exam_monitor.py", "--source", cam, *monitor_args)
     print("\n결과와 녹화는 jh-model\\results 폴더에 있어요.")
 
 
@@ -65,7 +87,7 @@ def main():
     elif mode == "quick":
         banner("지난번에 맞춘 자리 그대로 바로 녹화 (나만 판정, 모자이크 없음)",
                "노트북이나 의자를 옮겼으면 1번 파일을 쓰세요.", END)
-        run("jh_exam_monitor.py", "--only-me")
+        run("jh_exam_monitor.py", "--source", pick_cam(), "--only-me")
         print("\n결과와 녹화는 jh-model\\results 폴더에 있어요.")
     elif mode == "multi":
         banner("화면에 앉아 있는 사람마다 자리를 자동으로 만들고 모두 판정 (모자이크 없음)",
@@ -105,6 +127,15 @@ def main():
             print("번호가 없어요.")
             return
         open_video_and_result(vs[int(pick) - 1])
+    elif mode in ("collect_touch", "collect_desk"):
+        which = mode.split("_")[1]
+        what = {"touch": "2번 옷 만지기 (목 → 어깨 → 팔 → 상반신), 행동 10개",
+                "desk": "3번 책상 밑 손 + 배꼽 아래 (카메라를 높은 곳에), 행동 7개"}[which]
+        banner("학습용 녹화: " + what,
+               "화면 위 안내대로 행동하면 정답이 자동으로 같이 저장돼요",
+               "Enter 시작 / Space 멈춤·계속 / r 방금 행동 다시 / n 건너뛰기 / q 끝내기")
+        run("jh_collect.py", "--source", pick_cam(), "--set", which)
+        print("\n저장 위치: jh-model\\results\\collect")
     else:
         print(__doc__)
 

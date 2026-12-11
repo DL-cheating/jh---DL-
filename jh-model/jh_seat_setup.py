@@ -67,8 +67,26 @@ def clip_zone(z, mz):
     return max(parts, key=lambda q: (q[2] - q[0]) * (q[3] - q[1]))
 
 
+def split_neighbors(desks, zs):
+    """같은 줄 옆 사람끼리 자리 영역이 겹치면 두 책상 가운데에서 나눔 (12/11, 4명 이상 대비)"""
+    zs = [list(z) for z in zs]
+    for i, a in enumerate(desks):
+        for j, b in enumerate(desks):
+            if j <= i:
+                continue
+            same_row = min(a[3], b[3]) - max(a[1], b[1]) > 0.5 * min(a[3] - a[1], b[3] - b[1])
+            if not same_row:
+                continue
+            l, r = (i, j) if a[0] + a[2] < b[0] + b[2] else (j, i)
+            if zs[l][2] > zs[r][0]:
+                mid = int(((desks[l][0] + desks[l][2]) / 2 + (desks[r][0] + desks[r][2]) / 2) / 2)
+                mid = min(max(mid, desks[l][2]), desks[r][0]) if desks[l][2] <= desks[r][0] else mid
+                zs[l][2], zs[r][0] = mid, mid
+    return zs
+
+
 def zones_for(desks, w, h):
-    zs = [zone_from_desk(d, w, h) for d in desks]
+    zs = split_neighbors(desks, [zone_from_desk(d, w, h) for d in desks])
     if ME_IDX is not None and ME_IDX < len(zs):
         zs = [z if i == ME_IDX else clip_zone(z, zs[ME_IDX]) for i, z in enumerate(zs)]
     return zs
@@ -124,9 +142,8 @@ def live_frame(cap, model_path, grid="", me_on=False, skip=(), empty=0):
 def grab_frame(source, live=False, model_path=None, grid="", me_on=False, skip=(), empty=0):
     if os.path.isfile(source) and source.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
         return cv2.imread(source)
-    cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+    from jh_rules.jh_common import open_cam
+    cap = open_cam(source)
     if live:
         frame = live_frame(cap, model_path, grid, me_on, skip, empty)
         cap.release()
@@ -453,7 +470,8 @@ def main():
     seats = [{"id": f"S{i + 1}", "desk": d, "zone": z} for i, (d, z) in enumerate(zip(desks, zones_for(desks, w, h)))]
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump({"frame_size": [w, h], "seats": seats}, f, ensure_ascii=False, indent=2)
-    cv2.imwrite(os.path.splitext(args.out)[0] + "_preview.jpg", draw(blur_faces(frame, args.model), desks))
+    shot = blur_faces(frame, args.model) if BLUR_LIVE else frame  # --no-blur 면 미리보기도 모자이크 안 함
+    cv2.imwrite(os.path.splitext(args.out)[0] + "_preview.jpg", draw(shot, desks))
     print(f"[저장] {args.out}  (자리 {len(seats)}개)")
 
     # 배치도 틀: 이미 있으면 건드리지 않음

@@ -20,3 +20,6 @@ __pycache__/
 
 # 지우개 참고 사진 (내 손·책상이 찍힐 수 있음)
 jh-model/eraser_refs/
+
+# 학습한 모델 (내 관절 데이터로 만든 것)
+jh-model/models/*.joblib

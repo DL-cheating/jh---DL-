@@ -6,7 +6,6 @@
   jh_rules/jh_absent.py        1) 자리비움 (0/1)
   jh_rules/jh_wrist_off.py     2) 손목 책상 위에 없음 (횟수)
   jh_rules/jh_touch_clothes.py 3) 옷(얼굴 밑) 만지기 (횟수)
-  jh_rules/jh_objects.py       + 책상 위 물건 (시험지, 필기구, 수정도구)
 
 먼저 jh_seat_setup.py 로 seats.json(책상 영역)과 seating.csv(수험번호)를 만들어야 합니다.
 
@@ -32,11 +31,11 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from jh_rules import jh_absent, jh_common, jh_objects, jh_touch_clothes, jh_wrist_off  # noqa: E402
-from jh_rules.jh_common import Episode, MoveCounter, assign, fmt, person_list, zoom_refine  # noqa: E402
+from jh_rules import jh_absent, jh_common, jh_touch_clothes, jh_wrist_off  # noqa: E402
+from jh_rules.jh_common import (Episode, MoveCounter, assign, behaviors, face_box, fmt, open_cam,  # noqa: E402
+                                 person_list, zoom_refine)
 
 PREDICT_EVERY = 2     # 몇 프레임마다 AI를 돌릴지 (속도 조절)
-OBJ_EVERY = 10        # 물건 인식은 무거워서 더 드물게
 CLIP_PAD = 10         # 결과 영상 구간: 행동 앞뒤로 몇 초씩 (프론트 문서 기준)
 REC_FPS = 10          # 웹캠 녹화 초당 장면 수
 STOP_FILE = "STOP"    # 이 이름의 파일이 생기면 결과 저장 후 종료 (키가 안 먹을 때)
@@ -59,7 +58,6 @@ STRICT = [
     (jh_touch_clothes, "CHEST", 1.0),
     (jh_touch_clothes, "WR_CONF", 0.3),
     (jh_common, "GAP_SEC", 0.5),
-    (jh_objects, "OBJ_CONF", 0.1),
 ]
 
 
@@ -124,7 +122,6 @@ def main():
     ap.add_argument("--strict", action="store_true", help="엄격 모드: 짧고 애매한 행동도 다 잡기 (오탐 늘어남)")
     ap.add_argument("--no-zoom", action="store_true", help="멀리 있는 사람 확대해서 다시 보기 끄기")
     ap.add_argument("--no-record", action="store_true", help="감독 화면 녹화 끄기")
-    ap.add_argument("--no-objects", action="store_true", help="책상 위 물건 인식 끄기")
     args = ap.parse_args()
     if args.strict:
         apply_strict()
@@ -144,13 +141,10 @@ def main():
     log = []
     eps = {s["id"]: {key: Episode(s, mod.NAME, sec, log) for key, mod, sec, _, _ in ITEMS} for s in seats}
     tc = jh_touch_clothes
-    moves = {s["id"]: MoveCounter(s, tc.MOVE_NAME, tc.MOVE_PRESS_SEC, tc.MOVE_RELEASE_SEC, log) for s in seats}
-    obj_model = None
-    if not args.no_objects and os.path.exists(jh_objects.WORLD_MODEL):
-        obj_model = jh_objects.load()
-        print("[물건 인식] 시험지, 필기구, 수정도구 켜짐")
-    obj_sec = {s["id"]: {k: 0.0 for k in jh_objects.KINDS} for s in seats}
-    objs, obj_last_t = [], None
+    # 옷 만지기: 닿을 때마다 1회, 잠깐 닿음 = 터치 / HOLD_SEC 이상 = 만짐
+    moves = {s["id"]: MoveCounter(s, tc.TAP_NAME, tc.MOVE_PRESS_SEC, tc.MOVE_RELEASE_SEC, log,
+                                  long_sec=tc.HOLD_SEC, long_kind=tc.HOLD_NAME,
+                                  release_miss=tc.MOVE_RELEASE_MISS) for s in seats}
 
     # 입력: 사진이면 같은 장면을 반복 재생, 영상·웹캠은 그대로
     still = None
@@ -158,12 +152,11 @@ def main():
         still = cv2.imread(args.source)
         fps = 10.0
     else:
-        cap = cv2.VideoCapture(int(args.source) if args.source.isdigit() else args.source)
-        if args.source.isdigit():
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+        cap = open_cam(args.source)
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     live = args.source.isdigit()
+    # 웹캠은 화면이 들어올 때마다 판정 (12/11: 두 장면마다 하니 판정 간격이 약 0.9초라 짧은 터치를 놓침)
+    pred_every = 1 if live else PREDICT_EVERY
 
     win = "exam_monitor  (q: quit, s: save frame)"
     if not args.no_show:
@@ -193,7 +186,7 @@ def main():
         if args.max_sec and t >= args.max_sec:
             break
 
-        if frame_idx % PREDICT_EVERY == 0:
+        if frame_idx % pred_every == 0:
             r = model(frame, imgsz=args.imgsz, verbose=False)[0]
             sk = r.plot(boxes=False, labels=False)  # 관절 뼈대만 그림
             blur_boxes = others_boxes(r) if args.blur_others else []
@@ -203,7 +196,7 @@ def main():
             if only_me and people:
                 people = [max(people, key=lambda q: q["box"][2] - q["box"][0])]  # 가장 넓은 사람 = 나
             assigned = assign(people, seats)
-            zones = {}
+            zones, faces = {}, {}
             for s in seats:
                 p = assigned.get(s["id"])
                 for key, mod, _, _, _ in ITEMS:
@@ -213,20 +206,12 @@ def main():
                         moves[s["id"]].update(v, t)
                 if p is not None:
                     zones[s["id"]] = jh_touch_clothes.zone(p, s)
-
-        if obj_model is not None and frame_idx % OBJ_EVERY == 0:
-            objs = jh_objects.detect(obj_model, frame, args.imgsz)
-            dt = 0.0 if obj_last_t is None else t - obj_last_t
-            obj_last_t = t
-            for sid, kinds in jh_objects.by_seat(objs, seats).items():
-                for k in kinds:
-                    obj_sec[sid][k] += dt
+                    faces[s["id"]] = face_box(p)
 
         show = sk.copy() if sk is not None else frame.copy()
         for b in blur_boxes:
             pixelate(show, b)
             pixelate(frame, b)  # s 로 저장하는 사진에도 남지 않게
-        jh_objects.draw(show, objs)
         alerts = []
         for s in seats:
             e = eps[s["id"]]
@@ -239,8 +224,13 @@ def main():
                 tz = [int(v) for v in zones[s["id"]]]
                 cv2.rectangle(show, (tz[0], tz[1]), (tz[2], tz[3]), (0, 255, 255), 1)
             cv2.putText(show, s["label"], (z[0] + 6, z[1] + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, c, 2)
-            cv2.putText(show, f"A{e['absent'].count} T{e['touch'].count}({moves[s['id']].count}) W{e['wrist'].count}",
+            cv2.putText(show, f"A{e['absent'].count} T{moves[s['id']].count - moves[s['id']].long}/H{moves[s['id']].long} W{e['wrist'].count}",
                         (z[0] + 6, z[1] + 56), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            fb = faces.get(s["id"])
+            if fb is not None:  # 얼굴 테두리 (예비용: 관절로 계산). 감지되면 색이 바뀌고 위에 행동 이름
+                cv2.rectangle(show, (fb[0], fb[1]), (fb[2], fb[3]), c, 4 if active else 2)
+                tag = s["id"] + (" " + "/".join(n for n, _, _ in active) if active else "")
+                cv2.putText(show, tag, (fb[0], max(20, fb[1] - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.8, c, 2)
             for name, color, key in active:
                 alerts.append((f"{s['label']} {name} {e[key].current(t):.0f}s", color))
 
@@ -295,6 +285,7 @@ def main():
         return int(m) * 60 + int(sec_)
 
     dur = t
+    log[:] = [r for r in log if r[2] != tc.NAME]  # 옷 만지기는 터치/만짐 기록만 남김 (덩어리 기록은 화면 경고용)
     summary = []
     for s in seats:
         e = eps[s["id"]]
@@ -303,9 +294,12 @@ def main():
             "absent": 1 if e["absent"].count > 0 else 0,
             "absent_count": e["absent"].count, "absent_sec": round(e["absent"].total, 1),
             "wrist_off_count": e["wrist"].count, "wrist_off_sec": round(e["wrist"].total, 1),
-            "touch_count": e["touch"].count, "touch_sec": round(e["touch"].total, 1),
-            "touch_moves": moves[s["id"]].count,
-            "objects_sec": {k: round(v, 1) for k, v in obj_sec[s["id"]].items()} if obj_model else None,
+            "touch_count": moves[s["id"]].count,  # 옷 만지기 전체 = 터치 + 만짐
+            "touch_tap": moves[s["id"]].count - moves[s["id"]].long,
+            "touch_hold": moves[s["id"]].long,
+            "behaviors": behaviors([{"event": r[2], "start": r[3], "end": r[4], "sec": r[5],
+                                     "clock_start": clock(r[3]), "clock_end": clock(r[4])}
+                                    for r in log if r[0] == s["id"]]),
         })
 
     with open(f"results/summary_{stamp}.json", "w", encoding="utf-8") as f:
@@ -323,17 +317,12 @@ def main():
 
     print("\n================ 결과 ================")
     print(f"시작 {started_str}, 길이 {fmt(t)}")
-    print("자리   수험번호      자리비움(0/1)  손목 책상 밖  옷 만지기 / 동작(반복)")
+    print("자리   수험번호      자리비움(0/1)  손목 책상 밖  옷 만지기 (터치 · 만짐)")
     for r in summary:
         print(f"{r['seat_id']:<6}{r['exam_no'] or '-':<12}"
               f"{r['absent']} ({r['absent_sec']:.0f}s)      "
               f"{r['wrist_off_count']}회 ({r['wrist_off_sec']:.0f}s)    "
-              f"{r['touch_count']}회 ({r['touch_sec']:.0f}s) / 동작 {r['touch_moves']}회")
-    if obj_model:
-        print("물건이 보인 시간(초)  시험지 / 필기구 / 수정도구")
-        for r in summary:
-            o = r["objects_sec"]
-            print(f"{r['seat_id']:<6}" + " / ".join(f"{o[k]:.0f}" for k in jh_objects.KINDS))
+              f"{r['touch_count']}회 (터치 {r['touch_tap']} · 만짐 {r['touch_hold']})")
     print(f"저장: results/summary_{stamp}.json, results/events_{stamp}.csv")
     if writer is not None:
         print(f"녹화: {video_path}")
