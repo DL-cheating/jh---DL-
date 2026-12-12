@@ -60,7 +60,7 @@ def seats_then_monitor(setup_args, monitor_args):
     cam = pick_cam()
     if run("jh_seat_setup.py", "--source", cam, *setup_args) != 0:
         return
-    run("jh_exam_monitor.py", "--source", cam, *monitor_args)
+    run("jh_exam_monitor.py", "--source", cam, "--seats", "seats.json", *monitor_args)  # 12/12: 기본이 '자리 훑기'로 바뀌어서 직접 지정
     print("\n결과와 녹화는 jh-model\\results 폴더에 있어요.")
 
 
@@ -87,12 +87,16 @@ def main():
     elif mode == "quick":
         banner("지난번에 맞춘 자리 그대로 바로 녹화 (나만 판정, 모자이크 없음)",
                "노트북이나 의자를 옮겼으면 1번 파일을 쓰세요.", END)
-        run("jh_exam_monitor.py", "--source", pick_cam(), "--only-me")
+        run("jh_exam_monitor.py", "--source", pick_cam(), "--seats", "seats.json", "--only-me")
         print("\n결과와 녹화는 jh-model\\results 폴더에 있어요.")
     elif mode == "multi":
-        banner("화면에 앉아 있는 사람마다 자리를 자동으로 만들고 모두 판정 (모자이크 없음)",
-               "1) angle 창: 모두 보이게 각도 맞추고 Enter", "2) 감독 화면: 녹화 시작", "3) " + END)
-        seats_then_monitor(["--auto", "--live", "--no-blur"], [])
+        banner("처음 5초 동안 자리를 훑고(팀 공통 자리 인식) 모두 판정 (모자이크 없음)",
+               "1) 처음 5초: 모두 앉아서 팔을 책상 위에 올려 두세요 (평소 자세·책상 색을 배움)",
+               "2) 그다음 자동으로 판정·녹화 시작", "3) " + END)
+        if os.path.exists("seating.csv"):
+            os.remove("seating.csv")
+        run("jh_exam_monitor.py", "--source", pick_cam())  # 12/12: --seats 없이 = 자리 먼저 훑기
+        print("\n결과와 녹화는 jh-model\\results 폴더에 있어요.")
     elif mode == "result":
         print("가장 최근 결과 창을 띄워요. (아무 키나 누르거나 X 로 닫기)")
         run("jh_show_result.py")

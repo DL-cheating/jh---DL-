@@ -77,7 +77,7 @@ def main():
         def pick(name):
             return [r for r in ev if r["event"] == name]
 
-        ab, wr = pick("자리비움"), pick("손목 책상 밖")
+        ab, wr = pick("자리비움"), pick("손목 책상 밑") + pick("손목 책상 밖")
         tap, hold = pick("옷 만지기(터치)"), pick("옷 만지기(만짐)")
         s.update({
             "absent": 1 if ab else 0, "absent_count": len(ab),
@@ -101,7 +101,7 @@ def main():
         w.writerows(kept)
 
     print(f"녹화 {fmt(n)}부터 = 시험 00:00  (뺀 사건 {len(rows) - len(kept)}개)")
-    print("자리   자리비움(0/1)  손목 책상 밖  옷 만지기 / 동작")
+    print("자리   자리비움(0/1)  손목 책상 밑  옷 만지기 / 동작")
     for s in sm["seats"]:
         print(f"{s['seat_id']:<6} {s['absent']} ({s['absent_sec']:.0f}s)   "
               f"{s['wrist_off_count']}회 ({s['wrist_off_sec']:.0f}s)   "

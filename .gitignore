@@ -23,3 +23,6 @@ jh-model/eraser_refs/
 
 # 학습한 모델 (내 관절 데이터로 만든 것)
 jh-model/models/*.joblib
+
+# 손 인식 모델 (MediaPipe, 각자 받기: jh_docs/jh_3_touch_clothes.md)
+jh-model/models/*.task

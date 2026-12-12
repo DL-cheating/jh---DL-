@@ -5,7 +5,7 @@
 | 문서 | 행동 기준 | 백엔드 출력 | 가중치 | 코드 |
 |---|---|---|---|---|
 | [jh_1_absent.md](jh_1_absent.md) | 자리비움 (화장실) | 0 / 1 | x 10 | `jh_rules/jh_absent.py` |
-| [jh_2_wrist_off.md](jh_2_wrist_off.md) | 손목 책상 위에 없음 (책상 밑으로 손) | 횟수 | x 2 | `jh_rules/jh_wrist_off.py` |
+| [jh_2_wrist_off.md](jh_2_wrist_off.md) | 손목 책상 밑 (손목 책상 위에 없음) | 횟수 | x 2 | `jh_rules/jh_wrist_off.py` |
 | [jh_3_touch_clothes.md](jh_3_touch_clothes.md) | 옷(얼굴 밑) 만지기 (터치 · 만짐) | 횟수 | x 1 | `jh_rules/jh_touch_clothes.py` |
 | [jh_0_common.md](jh_0_common.md) | 공통 (사람 찾기, 좌석, 시간 세기) | | | `jh_rules/jh_common.py` |
 

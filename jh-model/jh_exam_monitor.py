@@ -31,7 +31,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from jh_rules import jh_absent, jh_common, jh_touch_clothes, jh_wrist_off  # noqa: E402
+from jh_rules import jh_absent, jh_common, jh_touch_clothes, jh_touch_seq, jh_wrist_off  # noqa: E402
 from jh_rules.jh_common import (Episode, MoveCounter, assign, behaviors, face_box, fmt, open_cam,  # noqa: E402
                                  person_list, zoom_refine)
 
@@ -44,7 +44,7 @@ STOP_FILE = "STOP"    # 이 이름의 파일이 생기면 결과 저장 후 종�
 ITEMS = [
     ("absent", jh_absent, jh_absent.ABSENT_SEC, "AWAY", (0, 0, 255)),
     ("touch", jh_touch_clothes, jh_touch_clothes.TOUCH_SEC, "TOUCH", (0, 255, 255)),
-    ("wrist", jh_wrist_off, jh_wrist_off.WRIST_SEC, "HANDS OFF", (255, 0, 255)),
+    ("wrist", jh_wrist_off, jh_wrist_off.WRIST_SEC, "UNDER DESK", (255, 0, 255)),
 ]
 
 # --strict: 놓치지 않게 모든 기준을 느슨하게 (오탐은 늘어남). 전부 임의값
@@ -53,7 +53,7 @@ STRICT = [
     (jh_wrist_off, "WRIST_SEC", 1.0),
     (jh_touch_clothes, "TOUCH_SEC", 0.8),
     (jh_touch_clothes, "MOVE_PRESS_SEC", 0.1),
-    (jh_touch_clothes, "MOVE_RELEASE_SEC", 0.3),
+    (jh_touch_clothes, "MOVE_RELEASE_SEC", 1.0),
     (jh_touch_clothes, "SIDE", 0.3),
     (jh_touch_clothes, "CHEST", 1.0),
     (jh_touch_clothes, "WR_CONF", 0.3),
@@ -86,6 +86,93 @@ def load_seats(seats_path, seating_path):
     return seats
 
 
+SCAN_SEC = 5.0   # 시작할 때 자리를 훑는 시간 (팀 공통 cj-seat 기본값)
+
+
+def desk_guess(p):
+    """사람 1명 → 책상 영역 [x1, 윗면, x2,아래] (jh_seat_setup --auto 와 같은 방식: 손목 높이부터 사람 박스 아래까지)"""
+    x1, y1, x2, y2 = p["box"]
+    bh = y2 - y1
+    wr = [p["kxy"][j][1] for j in (9, 10) if p["kc"][j] >= 0.5]
+    top = min(wr) - 0.05 * bh if wr else y2 - bh / 3
+    return [x1, top, x2, y2 + 0.05 * bh]
+
+
+def scan_seats(read, model, args, fps, live, seating_path):
+    """팀 공통 자리 인식(seats.py, cj-seat)으로 먼저 자리를 훑어 정함 → 그다음 행동 인식.
+    번호는 팀 공통 규칙(D01 = 화면 아래 앞줄 왼쪽부터)이라 다른 팀원 기능과 같은 학생 = 같은 번호.
+    내 판정에 필요한 책상 영역은 훑는 동안 사람 앞의 흰 책상 윗면을 사진에서 찾아 정함 (jh_desk_edge, 12/11).
+    못 찾은 자리만 예전처럼 손목·몸 위치로 짐작.
+    손목 판정용으로 훑는 동안의 평소 팔 자세(팔꿈치·손목 위치)도 자리마다 저장 (12/11)."""
+    from seats import SeatMap, seat_point
+    from jh_seat_setup import split_neighbors, zone_from_desk
+    from jh_rules.jh_desk_edge import desk_mask, find_desk, learn_desk_color
+    from jh_rules.jh_wrist_off import arm_pose
+
+    sm = SeatMap(scan_sec=args.scan_sec, out_dir="results", prefix="jh")
+    seen, i, t0 = [], 0, time.time()
+    desk_color = None
+    print(f"[자리] {args.scan_sec:.0f}초 동안 자리를 훑어요 (팀 공통 자리 인식). 모두 자리에 앉아 있어 주세요.")
+    while True:
+        frame = read()
+        if frame is None:
+            break
+        t = time.time() - t0 if live else i / fps
+        i += 1
+        if not live and i % PREDICT_EVERY:
+            continue
+        people = person_list(model(frame, imgsz=args.imgsz, verbose=False)[0])
+        if not getattr(args, "no_zoom", False):
+            people = zoom_refine(model, frame, people)  # 12/13: 판정 때와 똑같이 확대해서 관절을 찾음 (안 하면 평소 자세를 잘못 배움)
+        if desk_color is None:
+            desk_color = learn_desk_color(frame, people)  # 12/12: 책상 색을 처음 장면에서 배움 (흰색 고정 X)
+        mask = desk_mask(frame, desk_color)
+        jh_wrist_off.PEOPLE = people
+        seen.append([(seat_point(p["box"], p["kxy"], p["kc"]), desk_guess(p), find_desk(mask, p), arm_pose(p))
+                     for p in people])
+        sids = sm.update(frame, t, [(j, p["box"], p["kxy"], p["kc"]) for j, p in enumerate(people)])
+        if not args.no_show:
+            show = frame.copy()
+            sm.draw_scanning(show, t, [(j, p["box"], p["kxy"], p["kc"]) for j, p in enumerate(people)])
+            cv2.imshow("exam_monitor  (q: quit, s: save frame)", show)
+            cv2.waitKey(1)
+        if sids is not None or (not sm.scanning and sm.seats):
+            break
+    if not sm.seats:
+        return None, None
+    h, w = frame.shape[:2] if frame is not None else (1080, 1920)
+    ids = list(sm.seats)
+    desks, bases, desks_wr = [], [], []
+    for sid in ids:
+        sx, sy, ss = sm.seats[sid]
+        mine = [(dg, de, ap) for frame_pts in seen for pt, dg, de, ap in frame_pts
+                if pt is not None and np.hypot(pt[0] - sx, pt[1] - sy) <= 0.6 * max(ss, pt[2])]
+        poses = [ap for _, _, ap in mine if ap is not None]
+        bases.append(np.nanmedian(np.array(poses), axis=0).tolist() if poses else None)  # 12/11: 평소 팔 자세
+        img = [de for _, de, _ in mine if de is not None]  # 12/11: 사진에서 찾은 흰 책상 윗면 우선
+        # 옷 만지기 영역 아래 끝은 예전처럼 평소 손목 높이 기준 (사진 책상으로 바꾸면 오탐 37 → 102)
+        desks_wr.append([int(v) for v in np.median(np.array([dg for dg, _, _ in mine]), axis=0)] if mine else None)
+        if img:
+            desks.append([int(v) for v in np.median(np.array(img), axis=0)])
+        elif mine:  # 못 찾으면 예전 방식 (손목 높이로 짐작)
+            desks.append([int(v) for v in np.median(np.array([dg for dg, _, _ in mine]), axis=0)])
+        else:  # 거의 안 보였으면 어깨 위치로 대략
+            desks.append([int(sx - ss / 2), int(sy + 0.6 * ss), int(sx + ss / 2), int(sy + 1.0 * ss)])
+    zones = split_neighbors(desks, [zone_from_desk(d, w, h) for d in desks])
+    names = {}
+    if os.path.exists(seating_path):
+        with open(seating_path, encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                names[row["seat_id"]] = (row.get("exam_no", "").strip(), row.get("name", "").strip())
+    seats = []
+    for sid, d, z, b, dw in zip(ids, desks, zones, bases, desks_wr):
+        exam_no, name = names.get(sid, ("", ""))
+        seats.append({"id": sid, "desk": d, "zone": z, "exam_no": exam_no, "name": name,
+                      "label": f"{sid}({exam_no})" if exam_no else sid, "base": b, "desk_wr": dw or d,
+                      "pt": [sm.seats[sid][0], sm.seats[sid][1], sm.seats[sid][2] / 1.5]})  # 12/12: 자리 어깨 위치·평소 어깨 너비
+    return seats, sm
+
+
 def others_boxes(r, conf=0.3):
     """가장 넓은(카메라에 가장 가까운) 사람 = 나, 나머지 사람 박스 목록"""
     if r.boxes is None or len(r.boxes) == 0:
@@ -109,7 +196,9 @@ def pixelate(img, b, block=20):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", default="0", help="웹캠 번호, 영상 파일, 또는 사진 파일")
-    ap.add_argument("--seats", default="seats.json")
+    ap.add_argument("--seats", default=None,
+                    help="좌석 파일 (jh_seat_setup.py 로 만든 seats.json). 안 주면 시작할 때 팀 공통 자리 인식으로 먼저 훑음")
+    ap.add_argument("--scan-sec", type=float, default=SCAN_SEC, help="자리 훑는 시간(초)")
     ap.add_argument("--seating", default="seating.csv")
     ap.add_argument("--model", default="yolo11s-pose.pt")  # 12/10: n → s (손목·어깨를 더 잘 찾음, 약 2배 느림)
     ap.add_argument("--imgsz", type=int, default=1280, help="AI 입력 크기 (뒷줄이 작으면 크게)")
@@ -129,7 +218,36 @@ def main():
     from ultralytics import YOLO
 
     model = YOLO(args.model)
-    seats = load_seats(args.seats, args.seating)
+
+    # 입력: 사진이면 같은 장면을 반복 재생, 영상·웹캠은 그대로
+    still = None
+    if os.path.isfile(args.source) and args.source.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
+        still = cv2.imread(args.source)
+        fps = 10.0
+    else:
+        cap = open_cam(args.source)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    live = args.source.isdigit()
+
+    def read():
+        if still is not None:
+            return still.copy()
+        ok, f = cap.read()
+        return f if ok else None
+
+    seatmap = None
+    if args.seats:
+        seats = load_seats(args.seats, args.seating)
+    else:
+        # 1) 자리 인식 먼저 (팀 공통 seats.py) → 2) 행동 인식
+        seats, seatmap = scan_seats(read, model, args, 10.0 if still is not None else fps,
+                                    live, args.seating)
+        if not seats:
+            print("[자리] 앉아 있는 사람을 찾지 못해서 끝냅니다.")
+            return
+        print("[자리] " + ", ".join(f"{s['id']} 책상 {s['desk']}" for s in seats))
+        if still is None and not live:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # 녹화 영상은 처음부터 다시 (훑은 부분도 판정)
     only_me = args.only_me or args.blur_others
     if only_me:
         # 모자이크한 다른 사람·빈 자리는 결과에서 빼고, 내 자리(가장 큰 책상)만 판정
@@ -142,19 +260,11 @@ def main():
     eps = {s["id"]: {key: Episode(s, mod.NAME, sec, log) for key, mod, sec, _, _ in ITEMS} for s in seats}
     tc = jh_touch_clothes
     # 옷 만지기: 닿을 때마다 1회, 잠깐 닿음 = 터치 / HOLD_SEC 이상 = 만짐
+    delays = {s["id"]: jh_touch_seq.Delay() for s in seats}  # 12/13: 옷 만지기 0.6초 늦춰 판정
     moves = {s["id"]: MoveCounter(s, tc.TAP_NAME, tc.MOVE_PRESS_SEC, tc.MOVE_RELEASE_SEC, log,
                                   long_sec=tc.HOLD_SEC, long_kind=tc.HOLD_NAME,
                                   release_miss=tc.MOVE_RELEASE_MISS) for s in seats}
 
-    # 입력: 사진이면 같은 장면을 반복 재생, 영상·웹캠은 그대로
-    still = None
-    if os.path.isfile(args.source) and args.source.lower().endswith((".jpg", ".jpeg", ".png", ".bmp")):
-        still = cv2.imread(args.source)
-        fps = 10.0
-    else:
-        cap = open_cam(args.source)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    live = args.source.isdigit()
     # 웹캠은 화면이 들어올 때마다 판정 (12/11: 두 장면마다 하니 판정 간격이 약 0.9초라 짧은 터치를 놓침)
     pred_every = 1 if live else PREDICT_EVERY
 
@@ -191,19 +301,47 @@ def main():
             sk = r.plot(boxes=False, labels=False)  # 관절 뼈대만 그림
             blur_boxes = others_boxes(r) if args.blur_others else []
             people = person_list(r)
+            low_people = person_list(r, jh_common.ABSENT_CONF)  # 12/13: 자리비움 확인용 (확률 낮은 사람 포함)
             if not args.no_zoom:
                 people = zoom_refine(model, frame, people)
             if only_me and people:
                 people = [max(people, key=lambda q: q["box"][2] - q["box"][0])]  # 가장 넓은 사람 = 나
-            assigned = assign(people, seats)
+            if seatmap is not None:
+                # 팀 공통 자리 인식으로 배정 (가장 가까운 자리, 한 자리에 한 명, 자리 밖 사람은 None)
+                sids = seatmap.update(frame, t, [(j, p["box"], p["kxy"], p["kc"]) for j, p in enumerate(people)]) or {}
+                assigned = {sid: people[j] for j, sid in sids.items() if sid}
+                # 12/13: 앉아 있는 사람만 자리 주인으로 (지나가는 사람은 몸이 1.4~1.6배로 커 보임)
+                assigned = jh_common.seated_fix(assigned, people, seatmap.seats)
+            else:
+                assigned = assign(people, seats)
             zones, faces = {}, {}
+            jh_wrist_off.PEOPLE, jh_wrist_off.NOW = people, t  # 12/12: 앞사람 복귀 시각 계산용
+            jh_touch_clothes.FRAME = frame  # 12/13: 옷 만지기 손 인식용
             for s in seats:
                 p = assigned.get(s["id"])
+                # 12/11: 앞사람에 팔이 많이 가린 장면은 옷 만지기는 판정 안 함, 손목은 팔꿈치만 봄 (12/13)
+                hidden = p is not None and jh_common.occluded(p, people) > jh_common.OCC_MAX
                 for key, mod, _, _, _ in ITEMS:
+                    if hidden and key == "wrist":
+                        # 12/13: 손목은 못 믿으니 팔꿈치만 봄. 내려가 있으면 '책상 밑', 올라와 있으면 '아님'
+                        # (예전처럼 '이전 상태 유지'로 하면 한 번 켜진 뒤 가려진 동안 계속 켜져서 30초짜리 오탐이 생김)
+                        eps[s["id"]][key].update(jh_wrist_off.judge_hidden(p, s), t)
+                        continue
+                    if key == "touch":
+                        # 12/13: 옷 만지기는 시간 흐름 모델이 뒤 0.6초까지 보고 판단 → 결과가 0.6초 늦게, 원래 시각으로 들어옴
+                        # (가린 장면은 판정 안 함. 움직임 기록에는 넣음)
+                        cands = [] if hidden else jh_touch_clothes.candidates(p, s)
+                        for tv, v, skip in delays[s["id"]].push(t, p, cands, hidden):
+                            if not skip:
+                                eps[s["id"]][key].update(v, tv)
+                                moves[s["id"]].update(v, tv)
+                        continue
+                    if (key == "absent" and p is None and seatmap is not None and s["id"] in seatmap.seats
+                            and jh_common.someone_at_seat(low_people, seatmap.seats[s["id"]])):
+                        eps[s["id"]][key].update(False, t)  # 12/13: 확률 낮게라도 자리에 사람이 있음 → 자리비움 아님
+                        continue
                     v = mod.judge(p, s)
                     eps[s["id"]][key].update(v, t)
-                    if key == "touch":
-                        moves[s["id"]].update(v, t)
                 if p is not None:
                     zones[s["id"]] = jh_touch_clothes.zone(p, s)
                     faces[s["id"]] = face_box(p)
@@ -317,7 +455,7 @@ def main():
 
     print("\n================ 결과 ================")
     print(f"시작 {started_str}, 길이 {fmt(t)}")
-    print("자리   수험번호      자리비움(0/1)  손목 책상 밖  옷 만지기 (터치 · 만짐)")
+    print("자리   수험번호      자리비움(0/1)  손목 책상 밑  옷 만지기 (터치 · 만짐)")
     for r in summary:
         print(f"{r['seat_id']:<6}{r['exam_no'] or '-':<12}"
               f"{r['absent']} ({r['absent_sec']:.0f}s)      "

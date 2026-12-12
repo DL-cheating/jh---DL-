@@ -167,11 +167,11 @@ def behaviors(rows):
                       "clock_start": r.get("clock_start", ""), "clock_end": r.get("clock_end", "")}, **extra)
                 for r in rows if r["event"] == name]
 
-    ab, wr = times("자리비움"), times("손목 책상 밖")
+    ab, wr = times("자리비움"), times("손목 책상 밑") + times("손목 책상 밖")
     tap, hold = times("옷 만지기(터치)", kind="터치"), times("옷 만지기(만짐)", kind="만짐")
     return {
         "자리비움": {"value": 1 if ab else 0, "count": len(ab), "times": ab},
-        "손목 책상 밖": {"count": len(wr), "times": wr},
+        "손목 책상 밑": {"count": len(wr), "times": wr},
         "옷 만지기": {"count": len(tap) + len(hold), "touch": len(tap), "hold": len(hold),
                    "times": sorted(tap + hold, key=lambda x: x["start"])},
     }
@@ -194,8 +194,9 @@ def is_standing(k, kc, box, conf=KP_CONF):
     return (y2 - y1) > STAND_RATIO * (x2 - x1) and max(kc[L_ANK], kc[R_ANK]) >= conf
 
 
-def person_list(r):
-    """YOLO pose 결과 → 앉은 사람 목록 (서 있는 사람 제외)"""
+def person_list(r, min_conf=None):
+    """YOLO pose 결과 → 앉은 사람 목록 (서 있는 사람 제외). min_conf: 사람 확률 기준 (기본 PERSON_CONF)"""
+    min_conf = PERSON_CONF if min_conf is None else min_conf
     out = []
     if r.boxes is None or r.keypoints is None:
         return out
@@ -204,7 +205,7 @@ def person_list(r):
     kxy = r.keypoints.xy.cpu().numpy()
     kc = r.keypoints.conf.cpu().numpy() if r.keypoints.conf is not None else np.ones(kxy.shape[:2])
     for i, c in enumerate(confs):
-        if c < PERSON_CONF:
+        if c < min_conf:
             continue
         x1, y1, x2, y2 = xyxy[i]
         k, kcf = kxy[i], kc[i]
@@ -279,3 +280,109 @@ def assign(people, seats):
         used_p.add(pi)
         result[seats[si]["id"]] = people[pi]
     return result
+
+
+OCC_MAX = 0.5  # 팔 영역이 앞사람 머리·어깨에 이 비율 넘게 가리면 손목·옷 만지기는 판정하지 않음 (12/11, 임의값)
+
+
+def occluded(p, people):
+    """p 의 팔 영역(어깨 ~ 어깨 아래 1.2배, 좌우 0.5배 넓힘)이 앞사람(박스 아래가 더 아래) 머리·어깨에 가린 비율 (0~1).
+    어깨가 안 보이면 1"""
+    k, kc = p["kxy"], p["kc"]
+    if min(kc[L_SH], kc[R_SH]) < KP_CONF:
+        return 1.0
+    sx1, sx2 = sorted([k[L_SH][0], k[R_SH][0]])
+    sw = sx2 - sx1
+    sy = (k[L_SH][1] + k[R_SH][1]) / 2
+    r = (sx1 - 0.5 * sw, sy, sx2 + 0.5 * sw, sy + 1.2 * sw)
+    area = max(1e-6, (r[2] - r[0]) * (r[3] - r[1]))
+    worst = 0.0
+    for q in people:
+        if q is p or q["box"][3] <= p["box"][3]:
+            continue
+        qk, qc, b = q["kxy"], q["kc"], q["box"]
+        if min(qc[L_SH], qc[R_SH]) >= KP_CONF:
+            hy = (qk[L_SH][1] + qk[R_SH][1]) / 2 + 0.6 * abs(qk[L_SH][0] - qk[R_SH][0])
+        else:
+            hy = b[1] + (b[3] - b[1]) * 0.4
+        w = max(0, min(r[2], b[2]) - max(r[0], b[0]))
+        h = max(0, min(r[3], hy) - max(r[1], b[1]))
+        worst = max(worst, w * h / area)
+    return worst
+
+
+# 12/13: 앉아 있는 사람만 자리 주인으로 (지나가는 사람을 빈자리 주인으로 착각하지 않게)
+SEAT_BIG = 1.3  # 몸 크기(어깨너비×1.5)가 자리 평소 크기의 이 배보다 크면 서서 걷는 사람 → 그 자리 사람 아님 (지나갈 때 1.4~1.6배, 앉은 사람 99% 는 1.2배 이하)
+
+
+def seated_fix(assigned, people, seat_pts):
+    """팀 공통 자리 배정 결과에서 '서서 지나가는 사람'(몸이 너무 크게 보임)만 빼고,
+    그 자리 근처의 다른 사람(앉은 주인)으로 바꿈. 어깨·귀가 안 보여 크기를 모르면 그대로 둠.
+    seat_pts: {자리: (x, y, 크기)}. 반환 {자리: 사람}"""
+    from seats import seat_point
+
+    def big(p, pt):
+        sp = seat_point(p["box"], p["kxy"], p["kc"])
+        return sp is not None and sp[2] / pt[2] > SEAT_BIG
+
+    out, used = {}, {id(p) for p in assigned.values()}
+    for sid, p in assigned.items():
+        pt = seat_pts.get(sid)
+        if pt is None or not big(p, pt):
+            out[sid] = p
+            continue
+        best = None  # 지나가는 사람 대신, 자리 근처에 있는 다른 (작은) 사람
+        for q in people:
+            if id(q) in used or big(q, pt):
+                continue
+            sp = seat_point(q["box"], q["kxy"], q["kc"])
+            if sp is None:
+                continue
+            d = ((sp[0] - pt[0]) ** 2 + (sp[1] - pt[1]) ** 2) ** 0.5 / pt[2]
+            if d <= 0.8 and (best is None or d < best[0]):
+                best = (d, q)
+        if best:
+            out[sid] = best[1]
+            used.add(id(best[1]))
+    # 12/13: 팀 공통 배정은 어깨·귀가 안 보이면(숙여서 손을 내릴 때 등) 사람을 자리에 안 넣음
+    # → 빈 자리는 남은 사람 중 '어깨 가운데(안 보이면 박스 위 1/3)'가 자리 점 가까이 있는 사람으로 채움
+    for sid, pt in seat_pts.items():
+        if sid in out:
+            continue
+        best = None
+        for q in people:
+            if id(q) in used:
+                continue
+            ax, ay = anchor_of(q)
+            d = ((ax - pt[0]) ** 2 + (ay - pt[1]) ** 2) ** 0.5 / pt[2]
+            if d <= 0.8 and (best is None or d < best[0]):
+                best = (d, q)
+        if best:
+            out[sid] = best[1]
+            used.add(id(best[1]))
+    return out
+
+
+def anchor_of(p):
+    k, kc, (x1, y1, x2, y2) = p["kxy"], p["kc"], p["box"]
+    if kc[L_SH] >= KP_CONF and kc[R_SH] >= KP_CONF:
+        return (k[L_SH][0] + k[R_SH][0]) / 2, (k[L_SH][1] + k[R_SH][1]) / 2
+    return (x1 + x2) / 2, y1 + (y2 - y1) / 3
+
+
+# 12/13: 자리비움 확인용. 앞사람과 겹치면 AI 확률이 0.5 아래로 떨어져 사람 목록에서 빠짐 → 자리비움 오탐 (조원 영상 수영 2:40)
+# 앉아 있을 때 0.43~0.85, 실제로 비웠을 때 0.0 → 빈자리로 보일 때 이 확률 이상인 사람이 자리에 있으면 '있음'
+ABSENT_CONF = 0.3
+
+
+def someone_at_seat(low_people, pt):
+    """확률 낮은 사람까지 포함한 목록에서, 자리 점(pt=(x, y, 크기)) 근처에 앉은 크기의 사람이 있는지"""
+    from seats import seat_point
+    for q in low_people:
+        sp = seat_point(q["box"], q["kxy"], q["kc"])
+        if sp is None:
+            continue
+        d = ((sp[0] - pt[0]) ** 2 + (sp[1] - pt[1]) ** 2) ** 0.5 / pt[2]
+        if d <= 0.5 and 0.55 <= sp[2] / pt[2] <= SEAT_BIG:
+            return True
+    return False
