@@ -48,6 +48,7 @@ HAND_DESK = 0.2   # 손 가장 아래가 책상(평소 손목 높이)보다 이�
 HAND_TOP = -0.1   # 손 가장 위가 어깨선보다 이만큼 넘게 위면 제외 (귀·머리·안경)
 HAND_UP = 0.2     # 손가락 뿌리(중지)가 손목보다 이만큼 넘게 위면 제외 (손을 세움 = 턱 괴기·얼굴로 가는 손)
 FRAME = None      # 부르는 쪽이 현재 화면을 넣어 줌 (없으면 손 인식 안 함)
+TRACE = None      # 12/14: 리스트를 넣어 주면 가슴 영역에 들어온 손마다 (자리, 손목, 손 모양 통과, 손 사진) 기록 (학습·분석용)
 WR_CONF = 0.4     # 옷을 쥐면 손목이 가려져 신뢰도가 떨어져서, 이 규칙만 기준을 낮춤 (0.5 → 0.4)
 
 
@@ -92,7 +93,10 @@ def candidates(person, seat):
         if hands is False or hands is None:
             out.append(j)  # 손 인식 없음 → 예전 방식
             continue
-        if not hand_ok(jh_hands.match(hands, k[j], sw), k, sw, seat):
+        ok = hand_ok(jh_hands.match(hands, k[j], sw), k, sw, seat)
+        if TRACE is not None:
+            TRACE.append((seat["id"] if seat else None, j, ok, jh_touch_cls.crop(FRAME, person, j)))
+        if not ok:
             continue
         p = jh_touch_cls.prob(FRAME, person, j)
         if p is None or p >= jh_touch_cls.CLS_THR:  # 모델이 없으면 손 모양 규칙까지만

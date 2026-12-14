@@ -128,8 +128,8 @@ def scan_seats(read, model, args, fps, live, seating_path):
             desk_color = learn_desk_color(frame, people)  # 12/12: 책상 색을 처음 장면에서 배움 (흰색 고정 X)
         mask = desk_mask(frame, desk_color)
         jh_wrist_off.PEOPLE = people
-        seen.append([(seat_point(p["box"], p["kxy"], p["kc"]), desk_guess(p), find_desk(mask, p), arm_pose(p))
-                     for p in people])
+        seen.append([(seat_point(p["box"], p["kxy"], p["kc"]), desk_guess(p), find_desk(mask, p), arm_pose(p),
+                      jh_wrist_off.shoulder_frame(p)) for p in people])
         sids = sm.update(frame, t, [(j, p["box"], p["kxy"], p["kc"]) for j, p in enumerate(people)])
         if not args.no_show:
             show = frame.copy()
@@ -145,19 +145,22 @@ def scan_seats(read, model, args, fps, live, seating_path):
     desks, bases, desks_wr = [], [], []
     for sid in ids:
         sx, sy, ss = sm.seats[sid]
-        mine = [(dg, de, ap) for frame_pts in seen for pt, dg, de, ap in frame_pts
+        mine = [(dg, de, ap, sh) for frame_pts in seen for pt, dg, de, ap, sh in frame_pts
                 if pt is not None and np.hypot(pt[0] - sx, pt[1] - sy) <= 0.6 * max(ss, pt[2])]
-        poses = [ap for _, _, ap in mine if ap is not None]
-        bases.append(np.nanmedian(np.array(poses), axis=0).tolist() if poses else None)  # 12/11: 평소 팔 자세
-        img = [de for _, de, _ in mine if de is not None]  # 12/11: 사진에서 찾은 흰 책상 윗면 우선
+        img = [de for _, de, _, _ in mine if de is not None]  # 12/11: 사진에서 찾은 흰 책상 윗면 우선
         # 옷 만지기 영역 아래 끝은 예전처럼 평소 손목 높이 기준 (사진 책상으로 바꾸면 오탐 37 → 102)
-        desks_wr.append([int(v) for v in np.median(np.array([dg for dg, _, _ in mine]), axis=0)] if mine else None)
+        desks_wr.append([int(v) for v in np.median(np.array([dg for dg, _, _, _ in mine]), axis=0)] if mine else None)
         if img:
             desks.append([int(v) for v in np.median(np.array(img), axis=0)])
         elif mine:  # 못 찾으면 예전 방식 (손목 높이로 짐작)
-            desks.append([int(v) for v in np.median(np.array([dg for dg, _, _ in mine]), axis=0)])
+            desks.append([int(v) for v in np.median(np.array([dg for dg, _, _, _ in mine]), axis=0)])
         else:  # 거의 안 보였으면 어깨 위치로 대략
             desks.append([int(sx - ss / 2), int(sy + 0.6 * ss), int(sx + ss / 2), int(sy + 1.0 * ss)])
+        # 12/14: 평소 팔 자세는 손을 책상 위에 올려 둔 장면에서만 배움
+        #   (촬영 시작 박수처럼 손을 책상보다 위로 든 장면은 버림 → 박수 자세를 '평소'로 배워 생기던 손목 오탐)
+        poses = [jh_wrist_off.desk_pose(ap, sh, desks[-1][1]) for _, _, ap, sh in mine]
+        poses = [ap for ap in poses if ap is not None]
+        bases.append(np.nanmedian(np.array(poses), axis=0).tolist() if poses else None)  # 12/11: 평소 팔 자세
     zones = split_neighbors(desks, [zone_from_desk(d, w, h) for d in desks])
     names = {}
     if os.path.exists(seating_path):
@@ -211,6 +214,8 @@ def main():
     ap.add_argument("--strict", action="store_true", help="엄격 모드: 짧고 애매한 행동도 다 잡기 (오탐 늘어남)")
     ap.add_argument("--no-zoom", action="store_true", help="멀리 있는 사람 확대해서 다시 보기 끄기")
     ap.add_argument("--no-record", action="store_true", help="감독 화면 녹화 끄기")
+    ap.add_argument("--dump", action="store_true",
+                    help="장면마다 자리별 관절·옷 만지기 후보 손 사진을 results/dump_시간.pkl 로 저장 (학습·분석용)")
     args = ap.parse_args()
     if args.strict:
         apply_strict()
@@ -283,6 +288,7 @@ def main():
     writer, rec_fps, rec_next = None, (REC_FPS if live else fps), 0.0
     video_path = f"results/video_{stamp}.mp4"
     frame_idx, t = 0, 0.0
+    dump = []  # --dump 용
     zones, sk, blur_boxes = {}, None, []
     while True:
         if still is not None:
@@ -317,6 +323,11 @@ def main():
             zones, faces = {}, {}
             jh_wrist_off.PEOPLE, jh_wrist_off.NOW = people, t  # 12/12: 앞사람 복귀 시각 계산용
             jh_touch_clothes.FRAME = frame  # 12/13: 옷 만지기 손 인식용
+            if args.dump:
+                jh_touch_clothes.TRACE = []
+                dump.append((t, {sid: (None if p is None else {k: p[k] for k in ("box", "kxy", "kc")})
+                                 for sid, p in ((s["id"], assigned.get(s["id"])) for s in seats)},
+                             jh_touch_clothes.TRACE))
             for s in seats:
                 p = assigned.get(s["id"])
                 # 12/11: 앞사람에 팔이 많이 가린 장면은 옷 만지기는 판정 안 함, 손목은 팔꿈치만 봄 (12/13)
@@ -452,6 +463,12 @@ def main():
         wr.writerows([row + [clock(row[3]), clock(row[4]), vname,
                              fmt(max(0, mmss(row[3]) - CLIP_PAD)), fmt(min(dur, mmss(row[4]) + CLIP_PAD))]
                       for row in log])
+
+    if args.dump:
+        import pickle
+        with open(f"results/dump_{stamp}.pkl", "wb") as f:
+            pickle.dump({"source": args.source, "fps": fps, "seats": [s["id"] for s in seats], "frames": dump}, f)
+        print(f"기록: results/dump_{stamp}.pkl")
 
     print("\n================ 결과 ================")
     print(f"시작 {started_str}, 길이 {fmt(t)}")

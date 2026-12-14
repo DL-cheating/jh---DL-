@@ -69,8 +69,12 @@ _relearn, _away, _front_seen, _front_left = {}, {}, set(), set()
 ARRIVE_SEC = 0.0  # 앞사람이 복귀한 지 이 초가 안 됐으면 '손 사라짐' 판정을 안 함 (자리 비웠다 돌아온 앞사람 → 12/12)
 FRONT_GAP = 10.0  # 앞사람이 이 초 넘게 안 보였다가 다시 오면 '자리 비웠다 복귀'로 봄
 _front_t, _front_last = {}, {}
-RELEARN_N = 0     # 확실히 보인 손 위치가 이만큼 모이면 평소 위치를 그 중앙값으로 고침 (0 = 안 고침)
-RELEARN_W = 300   # 최근 이만큼만 씀
+RELEARN_N = 60    # 보인 손 위치가 이만큼 모이면 평소 위치를 최근 것들의 중앙값으로 고침 (0 = 안 고침)
+                  #   12/14: 1~3라운드 영상에서 시작 박수 때 손을 든 자세를 '평소'로 배워서, 그냥 필기해도 '책상 밑'(B 16회 오탐)
+                  #   → 처음 5초만 믿지 않고 계속 고침 (임의값)
+RELEARN_W = 5000  # 최근 이만큼만 씀 (12/14: 300 → 5000 ≈ 영상 전체. 300(약 20초)이면 책상 밑 손까지 '평소'로 배워서
+                  #   조원 영상 손목 0.87 → 0.76. 5000 이면 새 영상 4개 오탐 17 → 6, 조원 영상 0.84, 5개 합계 0.66 → 0.75)
+RELEARN_CONF = KP_CONF  # 이 확실도 이상인 손 위치만 모음 (12/14: 0.92 → 0.5, 0.92 이상은 너무 드물어 거의 안 고쳐짐)
 _hist = {}
 _seen = {}    # (자리, 손목) → 확실히 보인 장면의 손목 높이들 (평소 위치를 아직 못 배웠을 때만 모음)
 _last = {}  # (자리, 손목) → 마지막으로 보인 곳이 '책상 모서리'였는지 (예전 방식)
@@ -95,6 +99,36 @@ def arm_pose(person):
     for w, e in ((2, 0), (3, 1)):
         if out[w][1] == out[w][1] and out[e][1] == out[e][1] and out[w][1] < out[e][1] - BASE_UP:
             out[w] = [nan, nan]
+    return out
+
+
+BASE_DESK = -0.25  # 12/14: 평소 자세는 손목이 책상 윗면 선보다 어깨 너비의 이 비율 위 ~ 그 아래(=책상 위에 올린 손)일 때만 배움
+                   #   촬영 시작 박수처럼 손을 책상 위 공중으로 든 장면은 버림 (임의값. -0.25: 7개 영상 손목 0.77 → 0.71, 조원 영상 0.84 → 0.78 — 책상선이 실제보다 낮게 잡혀 평소 손 일부도 빠짐)
+
+
+def shoulder_frame(person):
+    """(어깨 가운데 y, 어깨 너비). 어깨가 안 보이면 None"""
+    k, kc = person["kxy"], person["kc"]
+    if min(kc[L_SH], kc[R_SH]) < KP_CONF:
+        return None
+    sw = abs(k[L_SH][0] - k[R_SH][0])
+    return ((k[L_SH][1] + k[R_SH][1]) / 2, sw) if sw >= 1 else None
+
+
+def desk_pose(ap, sh, top):
+    """arm_pose 에서 책상 위에 올린 손목만 남김 (책상보다 위로 든 손목은 nan).
+    두 손 다 들었으면(박수 등) 팔꿈치도 nan → 그 장면은 평소 자세에 안 씀"""
+    if ap is None or sh is None:
+        return None
+    oy, sw = sh
+    t = (top - oy) / sw + BASE_DESK  # 책상 윗면 선 (어깨 기준, 어깨 너비 단위)
+    nan = float("nan")
+    out = [list(a) for a in ap]
+    for w in (2, 3):
+        if not (out[w][1] == out[w][1] and out[w][1] >= t):
+            out[w] = [nan, nan]
+    if out[2][1] != out[2][1] and out[3][1] != out[3][1]:
+        out[0], out[1] = [nan, nan], [nan, nan]
     return out
 
 
@@ -232,6 +266,8 @@ def judge_base(person, seat):
             continue  # 안 보이거나 앞사람 머리 위에 찍힘 → 이 장면은 이 손목으로 판단하지 않음
         base_y = seat["base"][bi][1]
         if base_y != base_y:  # 처음 5초에 이 손목이 안 보였음 → 보이는 장면에서 배움
+            if (k[j][1] - top) / sw < BASE_DESK:
+                continue  # 12/14: 책상보다 위로 든 손은 평소 자세로 배우지 않음
             got = _seen.setdefault((sid, j), [])
             got.append((k[j][1] - oy) / sw)
             if len(got) < LEARN_N:
@@ -239,7 +275,7 @@ def judge_base(person, seat):
             base_y = sorted(got)[len(got) // 2]
             seat["base"][bi][1] = base_y
         y = (k[j][1] - oy) / sw
-        if RELEARN_N and kc[j] >= VIS_CONF:
+        if RELEARN_N and kc[j] >= RELEARN_CONF:
             # 확실히 보이는(=책상 위) 손 위치를 계속 모아서 평소 위치를 고침 (12/12: 처음에 가려져 잘못 배운 경우 대비)
             h = _hist.setdefault((sid, j), [])
             h.append(y)

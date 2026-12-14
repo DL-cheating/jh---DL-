@@ -4,6 +4,11 @@
 
     python jh_train_touch.py                 # results/collect/collect_*.npz + 같은 이름 .mp4 전부
     python jh_train_touch.py --check         # 회차 하나씩 빼고 학습 → 뺀 회차로 시험한 점수도 출력
+    python jh_train_touch.py --normal        # 정상 시험 영상 예시(results/collect/normal_*.npz)도 '아님'으로 같이 학습
+
+12/14: 정상 시험 영상(jh_extract_normal.py)의 '아님' 예시는 기본으로는 안 씀.
+  시험해 보니(0라운드 2개, 1832개) 조원 영상 F1 0.78 → 0.33. '만짐' 예시는 전부 정면 녹화, 높은 각도 장면은 전부 '아님'이라
+  모델이 '높은 각도 = 아님'으로 배워 버림. 같은 시험장 영상의 '만짐' 예시(1라운드~)가 생긴 뒤에 같이 써야 함.
 
 학습용 녹화(jh_collect.py)에서 손목이 가슴 영역에 들어온 장면의 손 사진을 잘라
   만짐(1) = 어깨 주변 / 팔 / 가슴·배(배꼽 위) 만지기
@@ -62,6 +67,17 @@ def load(files):
                         y.append(int(lab in POS))
                         grp.append(f"{os.path.basename(npz)}#{int(d['round'][i])}")
     return np.array(X), np.array(y), np.array(grp)
+
+
+def load_normal(files):
+    """정상 시험 영상 예시 → 손 사진, 시간 흐름 창, 묶음 이름 (모두 '아님')"""
+    C_, W_, G_ = [], [], []
+    for f in files:
+        d = np.load(f)
+        C_ += list(d["crops"])
+        W_ += list(d["wins"])
+        G_ += [os.path.basename(f)] * len(d["crops"])
+    return np.array(C_, np.uint8).reshape(-1, cls.SZ, cls.SZ, 3), np.array(W_, np.float32).reshape(-1, seq.STEPS, 21), np.array(G_)
 
 
 def load_seq(files):
@@ -128,6 +144,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--files", nargs="*")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--normal", action="store_true")
+    ap.add_argument("--save-dir", default=None, help="모델 저장 폴더 (기본: models/)")
     a = ap.parse_args()
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
@@ -137,6 +155,17 @@ def main():
 
     files = a.files or sorted(glob.glob("results/collect/collect_*.npz"))
     X, y, grp = load(files)
+    nfiles = [] if not a.normal else sorted(glob.glob("results/collect/normal_*.npz"))
+    NC, NW, NG = load_normal(nfiles)
+    if len(NC):
+        print(f"정상 시험 영상 '아님' 예시 {len(NC)}개 ({', '.join(os.path.basename(f) for f in nfiles)})")
+        X = np.concatenate([X, NC])
+        y = np.concatenate([y, np.zeros(len(NC), int)])
+        grp = np.concatenate([grp, NG])
+    if a.save_dir:
+        os.makedirs(a.save_dir, exist_ok=True)
+        cls.MODEL = os.path.join(a.save_dir, os.path.basename(cls.MODEL))
+        seq.MODEL = os.path.join(a.save_dir, os.path.basename(seq.MODEL))
     print(f"손 사진 {len(X)}장 (만짐 {y.sum()} / 아님 {len(y) - y.sum()})")
     yolo = YOLO(cls.YOLO_W)
     F = cls.features(yolo, X)
@@ -160,6 +189,9 @@ def main():
 
     import torch
     Xs, ys = load_seq(files)
+    if len(NW):
+        Xs = np.concatenate([Xs, NW])
+        ys = np.concatenate([ys, np.zeros(len(NW), int)])
     print(f"시간 흐름 창 {len(Xs)}개 (만짐 {ys.sum()} / 아님 {len(ys) - ys.sum()})")
     torch.save(train_seq(Xs, ys), seq.MODEL)
     print("저장:", seq.MODEL)
