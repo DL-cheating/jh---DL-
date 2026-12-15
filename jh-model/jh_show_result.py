@@ -64,17 +64,20 @@ def render(sm, ev):
 
     y = 110
     cx = [30, 130, 300, 470, 680]
-    for x, h in zip(cx, ["좌석", "수험번호", "자리비움", "손목 책상 밑", "옷 만지기 (터치 · 만짐)"]):
+    touch = any("touch_count" in s for s in seats)  # 12/15: 옷 만지기 제외 후 결과에는 칸 없음 (예전 결과 파일은 그대로 보임)
+    heads = ["좌석", "수험번호", "자리비움", "손목 책상 밑"] + (["옷 만지기 (터치 · 만짐)"] if touch else [])
+    for x, h in zip(cx, heads):
         d.text((x, y), h, font=f_h, fill=(180, 180, 180))
     y += 42
     for s in seats:
-        flag = s["absent"] or s["touch_count"] or s["wrist_off_count"]
+        flag = s["absent"] or s.get("touch_count") or s["wrist_off_count"]
         c = (255, 120, 120) if flag else (190, 255, 190)
         vals = [s["seat_id"], s.get("exam_no") or "-",
                 f"{'O' if s['absent'] else 'X'}  ({s.get('absent_sec', 0):.0f}초)",
-                f"{s['wrist_off_count']}회  ({s.get('wrist_off_sec', 0):.0f}초)",
-                (f"{s['touch_count']}회  (터치 {s['touch_tap']} · 만짐 {s['touch_hold']})" if "touch_tap" in s
-                 else f"{s.get('touch_moves', '-')}회  (덩어리 {s['touch_count']}회)")]
+                f"{s['wrist_off_count']}회  ({s.get('wrist_off_sec', 0):.0f}초)"]
+        if touch:
+            vals.append(f"{s['touch_count']}회  (터치 {s['touch_tap']} · 만짐 {s['touch_hold']})" if "touch_tap" in s
+                        else f"{s.get('touch_moves', '-')}회  (덩어리 {s.get('touch_count', '-')}회)")
         for x, v in zip(cx, vals):
             d.text((x, y), str(v), font=f_r, fill=c)
         y += 52

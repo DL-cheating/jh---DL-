@@ -5,7 +5,7 @@
 항목별 판정 규칙은 jh_rules/ 폴더에 있습니다.
   jh_rules/jh_absent.py        1) 자리비움 (0/1)
   jh_rules/jh_wrist_off.py     2) 손목 책상 위에 없음 (횟수)
-  jh_rules/jh_touch_clothes.py 3) 옷(얼굴 밑) 만지기 (횟수)
+  jh_rules/jh_touch_clothes.py 3) 옷(얼굴 밑) 만지기 (횟수) — 12/15 프로젝트에서 제외, 꺼 둠 (USE_TOUCH)
 
 먼저 jh_seat_setup.py 로 seats.json(책상 영역)과 seating.csv(수험번호)를 만들어야 합니다.
 
@@ -31,7 +31,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from jh_rules import jh_absent, jh_common, jh_touch_clothes, jh_touch_seq, jh_wrist_off  # noqa: E402
+from jh_rules import jh_absent, jh_common, jh_touch_clothes, jh_touch_ens, jh_touch_seq, jh_wrist_off  # noqa: E402
 from jh_rules.jh_common import (Episode, MoveCounter, assign, behaviors, face_box, fmt, open_cam,  # noqa: E402
                                  person_list, zoom_refine)
 
@@ -46,6 +46,11 @@ ITEMS = [
     ("touch", jh_touch_clothes, jh_touch_clothes.TOUCH_SEC, "TOUCH", (0, 255, 255)),
     ("wrist", jh_wrist_off, jh_wrist_off.WRIST_SEC, "UNDER DESK", (255, 0, 255)),
 ]
+# 12/15: 옷 만지기는 프로젝트에서 제외 → 판정·화면 표시·결과에서 뺌. 코드·문서는 보관 (True 로 바꾸면 다시 켜짐)
+#   제외 이유: 관절로는 턱 괴기와 구분이 안 되고, 새 환경 시험(Desktop/오후)에서 F1 0.22 (jh_docs/jh_3_touch_clothes.md)
+USE_TOUCH = False
+if not USE_TOUCH:
+    ITEMS = [it for it in ITEMS if it[0] != "touch"]
 
 # --strict: 놓치지 않게 모든 기준을 느슨하게 (오탐은 늘어남). 전부 임의값
 STRICT = [
@@ -266,9 +271,13 @@ def main():
     tc = jh_touch_clothes
     # 옷 만지기: 닿을 때마다 1회, 잠깐 닿음 = 터치 / HOLD_SEC 이상 = 만짐
     delays = {s["id"]: jh_touch_seq.Delay() for s in seats}  # 12/13: 옷 만지기 0.6초 늦춰 판정
-    moves = {s["id"]: MoveCounter(s, tc.TAP_NAME, tc.MOVE_PRESS_SEC, tc.MOVE_RELEASE_SEC, log,
+    moves = {} if not USE_TOUCH else {s["id"]: MoveCounter(s, tc.TAP_NAME, tc.MOVE_PRESS_SEC, tc.MOVE_RELEASE_SEC, log,
                                   long_sec=tc.HOLD_SEC, long_kind=tc.HOLD_NAME,
                                   release_miss=tc.MOVE_RELEASE_MISS) for s in seats}
+    # 12/15: 옷 만지기를 평가 영상으로 학습한 두 모델 평균으로 판정 (jh_rules/jh_touch_ens.py). 모델이 없으면 예전 방식
+    use_ens = USE_TOUCH and tc.MODE == "ens" and jh_touch_ens.ready()
+    if use_ens:
+        moves = {s["id"]: jh_touch_ens.Seat(s, log, tc.TAP_NAME, tc.HOLD_NAME) for s in seats}
 
     # 웹캠은 화면이 들어올 때마다 판정 (12/11: 두 장면마다 하니 판정 간격이 약 0.9초라 짧은 터치를 놓침)
     pred_every = 1 if live else PREDICT_EVERY
@@ -338,6 +347,10 @@ def main():
                         # (예전처럼 '이전 상태 유지'로 하면 한 번 켜진 뒤 가려진 동안 계속 켜져서 30초짜리 오탐이 생김)
                         eps[s["id"]][key].update(jh_wrist_off.judge_hidden(p, s), t)
                         continue
+                    if key == "touch" and use_ens:
+                        moves[s["id"]].push(t, p, hidden)
+                        eps[s["id"]][key].update(moves[s["id"]].active, t)  # 화면 경고용
+                        continue
                     if key == "touch":
                         # 12/13: 옷 만지기는 시간 흐름 모델이 뒤 0.6초까지 보고 판단 → 결과가 0.6초 늦게, 원래 시각으로 들어옴
                         # (가린 장면은 판정 안 함. 움직임 기록에는 넣음)
@@ -354,7 +367,8 @@ def main():
                     v = mod.judge(p, s)
                     eps[s["id"]][key].update(v, t)
                 if p is not None:
-                    zones[s["id"]] = jh_touch_clothes.zone(p, s)
+                    if USE_TOUCH:
+                        zones[s["id"]] = jh_touch_clothes.zone(p, s)
                     faces[s["id"]] = face_box(p)
 
         show = sk.copy() if sk is not None else frame.copy()
@@ -373,7 +387,10 @@ def main():
                 tz = [int(v) for v in zones[s["id"]]]
                 cv2.rectangle(show, (tz[0], tz[1]), (tz[2], tz[3]), (0, 255, 255), 1)
             cv2.putText(show, s["label"], (z[0] + 6, z[1] + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, c, 2)
-            cv2.putText(show, f"A{e['absent'].count} T{moves[s['id']].count - moves[s['id']].long}/H{moves[s['id']].long} W{e['wrist'].count}",
+            m = moves.get(s["id"])
+            cnt = (f"A{e['absent'].count} T{m.count - m.long}/H{m.long} W{e['wrist'].count}" if m is not None
+                   else f"A{e['absent'].count} W{e['wrist'].count}")
+            cv2.putText(show, cnt,
                         (z[0] + 6, z[1] + 56), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
             fb = faces.get(s["id"])
             if fb is not None:  # 얼굴 테두리 (예비용: 관절로 계산). 감지되면 색이 바뀌고 위에 행동 이름
@@ -420,7 +437,8 @@ def main():
     for s in seats:
         for e in eps[s["id"]].values():
             e.close(t)
-        moves[s["id"]].close()
+        if s["id"] in moves:
+            moves[s["id"]].close()
 
     def clock(mmss):
         """경과 시간(mm:ss) → 실제 시각 HH:MM:SS (웹캠일 때만, 영상은 빈칸)"""
@@ -443,13 +461,14 @@ def main():
             "absent": 1 if e["absent"].count > 0 else 0,
             "absent_count": e["absent"].count, "absent_sec": round(e["absent"].total, 1),
             "wrist_off_count": e["wrist"].count, "wrist_off_sec": round(e["wrist"].total, 1),
-            "touch_count": moves[s["id"]].count,  # 옷 만지기 전체 = 터치 + 만짐
-            "touch_tap": moves[s["id"]].count - moves[s["id"]].long,
-            "touch_hold": moves[s["id"]].long,
             "behaviors": behaviors([{"event": r[2], "start": r[3], "end": r[4], "sec": r[5],
                                      "clock_start": clock(r[3]), "clock_end": clock(r[4])}
                                     for r in log if r[0] == s["id"]]),
         })
+        if USE_TOUCH:
+            m = moves[s["id"]]
+            summary[-1].update({"touch_count": m.count,  # 옷 만지기 전체 = 터치 + 만짐
+                                "touch_tap": m.count - m.long, "touch_hold": m.long})
 
     with open(f"results/summary_{stamp}.json", "w", encoding="utf-8") as f:
         json.dump({"start": started_str, "duration_sec": round(t, 1), "source": args.source,
@@ -472,12 +491,12 @@ def main():
 
     print("\n================ 결과 ================")
     print(f"시작 {started_str}, 길이 {fmt(t)}")
-    print("자리   수험번호      자리비움(0/1)  손목 책상 밑  옷 만지기 (터치 · 만짐)")
+    print("자리   수험번호      자리비움(0/1)  손목 책상 밑" + ("  옷 만지기 (터치 · 만짐)" if USE_TOUCH else ""))
     for r in summary:
         print(f"{r['seat_id']:<6}{r['exam_no'] or '-':<12}"
               f"{r['absent']} ({r['absent_sec']:.0f}s)      "
               f"{r['wrist_off_count']}회 ({r['wrist_off_sec']:.0f}s)    "
-              f"{r['touch_count']}회 (터치 {r['touch_tap']} · 만짐 {r['touch_hold']})")
+              + (f"{r['touch_count']}회 (터치 {r['touch_tap']} · 만짐 {r['touch_hold']})" if USE_TOUCH else ""))
     print(f"저장: results/summary_{stamp}.json, results/events_{stamp}.csv")
     if writer is not None:
         print(f"녹화: {video_path}")

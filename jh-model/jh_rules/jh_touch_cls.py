@@ -6,7 +6,7 @@
 모델 구조 (전이 학습)
   사진 특징: YOLO11s-pose 의 몸통(backbone)이 뽑는 512개 숫자 (이미 학습된 신경망, 고정)
   판정 부분: 그 512개로 '만짐 / 아님'을 맞히는 로지스틱 회귀 → 우리 데이터로 학습 (jh_train_touch.py)
-학습 데이터: 학습용 녹화(jh_collect.py --set touch / desk, 준혁 본인)
+학습 데이터: 학습용 녹화(jh_collect.py --set touch / desk, 본인)
   만짐 = 어깨 주변·팔·가슴·배 만지기 / 아님 = 목 만지기·턱 괴기·머리·귀 만지기·책상 위 손·쉬는 중
 모델 파일: models/jh_touch_cls.joblib (GitHub 에 안 올라감). 없으면 이 단계는 건너뜀
 """

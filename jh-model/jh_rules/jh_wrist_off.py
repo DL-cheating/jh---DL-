@@ -19,7 +19,7 @@
 
 import numpy as np
 
-from .jh_common import KP_CONF, L_SH, L_WR, R_SH, R_WR
+from .jh_common import KP_CONF, L_SH, L_WR, R_SH, R_WR, occluded
 
 NAME = "손목 책상 밑"
 OLD_NAME = "손목 책상 밖"  # 12/11 이전 결과 파일 이름
@@ -35,11 +35,18 @@ EDGE_IN = 0.2     # 모서리에서 책상 안쪽(필기하는 쪽)으로 책상
 EDGE_OUT = 0.0    # 모서리에서 몸 쪽(위)으로 책상 높이의 이 비율까지
 
 HIDE_EDGE = 0.05  # 손목이 사라졌을 때(앞사람 머리 위에 찍힘), 직전에 평소보다 이만큼 이상 내려가 있었으면 '책상 밑' (12/12, 임의값)
-                  #   조원 영상: 수영이 책상 밑으로 손을 넣으면 AI 가 손목을 앞사람(채정) 머리 위에 찍음 → 손목 F1 0.57 → 0.61
+                  #   조원 영상: 조원1이 책상 밑으로 손을 넣으면 AI 가 손목을 앞사람(조원3) 머리 위에 찍음 → 손목 F1 0.57 → 0.61
 
 HIDE_ELBOW = 0.13  # (12/12 조원 영상) 사라진 손목 쪽 팔꿈치가 평소보다 어깨 너비의 이만큼 이상 내려가 있어야 함 (손을 내리면 팔꿈치도 내려감)
 HIDE_CONF = 1.01   # 앞사람 머리 위에 찍힌 손목의 AI 확실도가 이 값보다 낮을 때만 '사라짐' (진짜 손이면 확실도가 높음)
 
+SMALL_DROP = 0.1  # 12/15: 조금(이 비율 이상)만 내려가도 확실도가 SMALL_CONF 미만이면 '책상 밑' (9.0 = 안 씀, 임의값)
+#   손이 책상 밑으로 들어가면 손목 점이 모서리에 걸려 조금만 내려가고 흐릿해짐. 9개 영상 F1 0.74 → 0.82, 오탐 그대로
+SMALL_CONF = 0.8  # 임의값
+VANISH_CONF = 0.0  # 12/15 실험: 손목 확신도가 이 값 미만(안 보임)이고 앞사람 가림 없고 팔꿈치가 보이며 내려가 있으면 '책상 밑' (0 = 안 씀)
+#   12/15 시험(0.5로 켬): 9개 영상 42/52 오탐 9 F1 0.83 (끔 0.82). 늘어난 건 1건뿐이고 다른 고사장(먼 자리·어두움·검은 소매·물건 가림) 오탐 위험 → 꺼 둠. Desktop/오후 최종 시험 때 켜고 끈 결과 비교 예정
+VANISH_EL = 0.0    # 그 팔꿈치가 평소보다 어깨 너비의 이만큼 이상 내려가 있어야 함
+VANISH_OCC = 0.0   # 앞사람에 가린 정도가 이 값 이하일 때만
 VIS_CONF = 0.92   # 보이는 손목이 내려가도, AI 확실도가 이 값보다 낮을 때만 '책상 밑' (12/12)
                   #   책상 밑으로 내린 손은 모서리에 반쯤 가려 확실도가 낮고(0.76~0.88), 책상 위에서 팔을 편 손은 다 보여서 높음(0.95)
 
@@ -212,7 +219,7 @@ def judge_base(person, seat):
     if lean:
         for key in (sid, (sid, L_WR), (sid, R_WR)):
             _low.pop(key, None)  # 돌린 자세에서 본 손 위치는 기억하지 않음
-        return False  # 몸을 옆으로 돌리거나 숙여 어깨가 좁아지거나 옮겨 감 → 평소 자세와 비교할 수 없음 (12/12: 준혁 2:34)
+        return False  # 몸을 옆으로 돌리거나 숙여 어깨가 좁아지거나 옮겨 감 → 평소 자세와 비교할 수 없음 (12/12: 조원4 2:34)
     if NOW is not None:
         # 앞사람이 FRONT_GAP 초 넘게 자리를 비우거나(떠남), 비웠다가 돌아오면(복귀)
         # → 내 손이 보이는 정도가 바뀌니 내 평소 자세를 다시 배움 (12/13, 예전엔 복귀 뒤 15초 멈춤)
@@ -262,6 +269,13 @@ def judge_base(person, seat):
             return True
     under, lows = False, []
     for (j, bi), hid in zip(((L_WR, 2), (R_WR, 3)), hidden):
+        if VANISH_CONF > 0 and kc[j] < VANISH_CONF and not hid and not on_front_head(person, j):
+            # 12/15 실험: 앞사람에 안 가렸는데 손목만 안 보이고, 그쪽 팔꿈치는 보이며 평소보다 내려가 있음 → 책상 밑
+            e, be = (L_EL, 0) if j == L_WR else (R_EL, 1)
+            eb = seat["base"][be][1]
+            if (kc[e] >= KP_CONF and eb == eb and (k[e][1] - oy) / sw - eb >= VANISH_EL
+                    and occluded(person, PEOPLE) <= VANISH_OCC):
+                under = True
         if kc[j] < KP_CONF or hid or on_front_head(person, j):
             continue  # 안 보이거나 앞사람 머리 위에 찍힘 → 이 장면은 이 손목으로 판단하지 않음
         base_y = seat["base"][bi][1]
@@ -290,6 +304,9 @@ def judge_base(person, seat):
             _low[(sid, j)] = drop if (kc[j] < VIS_CONF or not LOW_CONF) else min(drop, 0.0)
             _low_t[(sid, j)] = NOW
         if drop >= DROP and kc[j] < VIS_CONF and DESK_NEAR <= (k[j][1] - top) / sw <= DESK_FAR:
+            under = True
+        # 12/15: 손이 책상 밑으로 들어가면 손목 점이 책상 모서리에 남아 조금만 내려가고 확실도가 떨어짐 (3라운드1 조원3)
+        if drop >= SMALL_DROP and kc[j] < SMALL_CONF and DESK_NEAR <= (k[j][1] - top) / sw <= DESK_FAR:
             under = True
     if lows:
         _low[sid] = max(lows)
